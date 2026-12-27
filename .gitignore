@@ -1,0 +1,49 @@
+# Unity generated folders
+UnityProject/[Ll]ibrary/
+UnityProject/[Tt]emp/
+UnityProject/[Oo]bj/
+UnityProject/[Bb]uild/
+UnityProject/[Bb]uilds/
+UnityProject/[Ll]ogs/
+UnityProject/[Uu]ser[Ss]ettings/
+UnityProject/[Mm]emoryCaptures/
+UnityProject/[Rr]ecordings/
+UnityProject/.vs/
+UnityProject/.vscode/
+UnityProject/.idea/
+UnityProject/*.csproj
+UnityProject/*.unityproj
+UnityProject/*.sln
+UnityProject/*.suo
+UnityProject/*.user
+UnityProject/*.userprefs
+UnityProject/*.pidb
+UnityProject/*.booproj
+UnityProject/*.svd
+UnityProject/*.pdb
+UnityProject/*.mdb
+UnityProject/*.opendb
+UnityProject/*.VC.db
+UnityProject/sysinfo.txt
+UnityProject/crashlytics-build.properties
+
+# Blender backups
+*.blend1
+*.blend2
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Web dependencies & build output (built on Render via npm ci && npm run build)
+web/node_modules/
+web/dist/
+
+# Non-web folders (excluded so only web game + render.yaml push to GitHub)
+BlenderSource/
+UnityProject/
+concept art/
+Doc/
+.agents/
+.planning/
