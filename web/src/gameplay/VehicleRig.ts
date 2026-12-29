@@ -66,6 +66,8 @@ export class VehicleRig {
   private wrecked = false;
 
   private activeSkin: CarSkinSpec | null = null;
+  private paintOverrideHex: number | null = null;
+  private activePaintMats: THREE.MeshStandardMaterial[] = [];
   private exhaustFlame: THREE.Mesh | null = null;
   private headlightBeamMat: THREE.ShaderMaterial | null = null;
   private tailLightMats: THREE.MeshStandardMaterial[] = [];
@@ -207,56 +209,57 @@ export class VehicleRig {
       this.lastClearcoatEnabled = null;
       const heroRoot = gltf.scene.clone(true);
       this.sirenMats = { red: [], blue: [] };
-
-      const rainDropNorm = this.getOrCreateRainDropNormalMap();
-
-      // Upgrade & deduplicate materials by name so identical parts share 1 GPU material & merge cleanly (T3)
-      const tireAlbedo = loader.loadTexture('./assets/textures/hyper/T_Tire_Albedo.png', true, 1);
-      const tireNormal = loader.loadTexture('./assets/textures/hyper/T_Tire_Normal.png', false, 1);
-      const tireOrm = loader.loadORM('./assets/textures/hyper/T_Tire_ORM.webp', 1);
+      this.activePaintMats = [];
       this.tailLightMats = [];
       this.headLightMats = [];
+
+      const rainDropNorm = this.getOrCreateRainDropNormalMap();
+      const skin = this.activeSkin;
+      const paintSet = new Set(skin?.paintMatNames ?? ['Paint_Orange', 'CarPaint_Primary']);
+      const sirenRedSet = new Set(skin?.sirenRedMatNames ?? ['Em_Red', 'CarSiren_Red']);
+      const sirenBlueSet = new Set(skin?.sirenBlueMatNames ?? ['Em_Blue', 'CarSiren_Blue']);
+      const paintHex = this.paintOverrideHex ?? skin?.primaryHex ?? 0xd44b15;
+
+      // Preserve all embedded PBR textures/decals/plates/stripes/leather/carbon while upgrading & deduplicating materials!
       const upgradedMats = new Map<string, THREE.Material>();
-      const getUpgraded = (key: string, make: () => THREE.Material): THREE.Material => {
-        let hit = upgradedMats.get(key);
-        if (!hit) {
-          hit = make();
-          upgradedMats.set(key, hit);
-          this.modelDisposables.push(hit);
-        }
-        return hit;
-      };
-      heroRoot.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.castShadow = true;
-          obj.receiveShadow = true;
-          const m = obj.material;
-          if (m instanceof THREE.MeshStandardMaterial) {
-            const name = m.name || '';
-            if (name.includes('CarPaint_Primary')) {
-              obj.material = getUpgraded('CarPaint_Primary', () => {
-                const phys = new THREE.MeshPhysicalMaterial({
-                  name: 'CarPaint_Primary',
-                  color: 0xcf4a16,
-                  metalness: 0.72,
-                  roughness: 0.16,
-                  clearcoat: 1.0,
-                  clearcoatRoughness: 0.04,
-                  clearcoatNormalMap: rainDropNorm,
-                  clearcoatNormalScale: new THREE.Vector2(0.45, 0.45),
-                  envMapIntensity: 2.05,
-                });
-                // Metallic micro-flake sparkle + scratches + rust edges + biome-matched mud/desert dust!
-                phys.onBeforeCompile = (shader) => {
-                  shader.uniforms.uGrimeColor = this.grimeColorUniform;
-                  shader.uniforms.uGrimeStr = this.grimeStrengthUniform;
-                  shader.vertexShader = shader.vertexShader
-                    .replace('#include <common>', `#include <common>
-varying vec3 vCarLp;`)
-                    .replace('#include <begin_vertex>', `#include <begin_vertex>
-vCarLp = position;`);
-                  shader.fragmentShader = shader.fragmentShader
-                    .replace('#include <common>', `#include <common>
+      const getUpgraded = (orig: THREE.MeshStandardMaterial): THREE.Material => {
+        const hit = upgradedMats.get(orig.uuid);
+        if (hit) return hit;
+
+        const name = orig.name || '';
+        const isPrimaryPaint = paintSet.has(name);
+        const isGlass = name === 'Glass' || name === 'Glass_Dark' || name === 'Screen_Glass' || name === 'CarGlass';
+        const isTire = name.includes('Tyre') || name.includes('Tire') || name.includes('Tread') || name.includes('Sidewall');
+        const isChrome = name.includes('Chrome') || name.includes('Alu') || name.includes('Rim_Chrome') || name.includes('Fork_Gold') || name.includes('Titanium') || name.includes('Exhaust');
+        const isLightHead = name === 'LED' || name === 'Lamp_LED' || name === 'Lamp_White' || name === 'CarLight_Head';
+        const isLightTail = name === 'LED_Red' || name === 'Lamp_Red' || name === 'CarLight_Tail';
+        const isSirenRed = sirenRedSet.has(name);
+        const isSirenBlue = sirenBlueSet.has(name);
+        const isCyan = name.includes('CarAccent_Cyan');
+        const isDecalOrPlate = name.includes('Decal') || name.includes('Plate') || name.includes('Screen');
+
+        let created: THREE.Material;
+        if (isPrimaryPaint && !orig.map) {
+          const phys = new THREE.MeshPhysicalMaterial({
+            name: orig.name,
+            color: paintHex,
+            metalness: skin?.metalness ?? 0.62,
+            roughness: skin?.roughness ?? 0.20,
+            clearcoat: skin?.clearcoat ?? 1.0,
+            clearcoatRoughness: 0.045,
+            clearcoatNormalMap: rainDropNorm,
+            clearcoatNormalScale: new THREE.Vector2(0.32, 0.32),
+            envMapIntensity: 1.55,
+          });
+          // Subtle metallic flake + biome-matched lower-body mud/dust splatter!
+          phys.onBeforeCompile = (shader) => {
+            shader.uniforms.uGrimeColor = this.grimeColorUniform;
+            shader.uniforms.uGrimeStr = this.grimeStrengthUniform;
+            shader.vertexShader = shader.vertexShader
+              .replace('#include <common>', `#include <common>\nvarying vec3 vCarLp;`)
+              .replace('#include <begin_vertex>', `#include <begin_vertex>\nvCarLp = position;`);
+            shader.fragmentShader = shader.fragmentShader
+              .replace('#include <common>', `#include <common>
 uniform vec3 uGrimeColor;
 uniform float uGrimeStr;
 varying vec3 vCarLp;
@@ -265,168 +268,102 @@ float carNoise(vec2 p) {
   vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(carHash(i), carHash(i+vec2(1,0)), f.x), mix(carHash(i+vec2(0,1)), carHash(i+vec2(1,1)), f.x), f.y);
 }`)
-                    .replace('#include <map_fragment>', `#include <map_fragment>
+              .replace('#include <map_fragment>', `#include <map_fragment>
 {
-  // Subtle metallic paint flake variation
-  float flake = (carHash(floor(vCarLp.xz * 220.0 + vCarLp.y * 180.0)) - 0.5) * 0.08;
+  float flake = (carHash(floor(vCarLp.xz * 220.0 + vCarLp.y * 180.0)) - 0.5) * 0.06;
   diffuseColor.rgb *= (1.0 + flake);
-  // Subtle fine micro-scratches & rust edge chipping on lower sills & fender skirts
-  float scratch = smoothstep(0.86, 0.96, carNoise(vec2(vCarLp.x * 16.0, vCarLp.y * 38.0 + vCarLp.z * 8.0)));
-  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.42, 0.22, 0.11), scratch * 0.28);
-  // Lower-body dust/mud splatter fading smoothly up rocker panels & wheel lips
-  float grimeBand = 1.0 - smoothstep(-0.38, 0.22, vCarLp.y);
-  float splatter = smoothstep(0.32, 0.85, carNoise(vec2(vCarLp.x * 5.2, vCarLp.y * 10.5)));
-  diffuseColor.rgb = mix(diffuseColor.rgb, uGrimeColor, grimeBand * (0.20 + splatter * 0.36) * uGrimeStr);
+  float grimeBand = 1.0 - smoothstep(-0.38, 0.14, vCarLp.y);
+  float splatter = smoothstep(0.36, 0.88, carNoise(vec2(vCarLp.x * 5.2, vCarLp.y * 10.5)));
+  diffuseColor.rgb = mix(diffuseColor.rgb, uGrimeColor, grimeBand * (0.14 + splatter * 0.28) * uGrimeStr);
 }`)
-                    .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+              .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
 {
-  float grimeR = 1.0 - smoothstep(-0.38, 0.14, vCarLp.y);
-  roughnessFactor = mix(roughnessFactor, 0.72, grimeR * 0.54 * uGrimeStr);
+  float grimeR = 1.0 - smoothstep(-0.38, 0.10, vCarLp.y);
+  roughnessFactor = mix(roughnessFactor, 0.68, grimeR * 0.44 * uGrimeStr);
 }`);
-                };
-                phys.customProgramCacheKey = () => 'hero_car_paint_dust_rust_v2';
-                return phys;
-              });
-            } else if (name.includes('CarGlass')) {
-              obj.material = getUpgraded('CarGlass', () => new THREE.MeshPhysicalMaterial({
-                name: 'CarGlass',
-                color: 0x05090e,
-                metalness: 0.28,
-                roughness: 0.025,
-                clearcoat: 1.0,
-                clearcoatRoughness: 0.02,
-                clearcoatNormalMap: rainDropNorm,
-                clearcoatNormalScale: new THREE.Vector2(0.32, 0.32),
-                reflectivity: 1.0,
-                envMapIntensity: 2.35,
-              }));
-            } else if (name.includes('CarRim_Bronze')) {
-              obj.material = getUpgraded('CarRim_Bronze', () => new THREE.MeshStandardMaterial({
-                name: 'CarRim_Bronze',
-                color: 0x3b424a,
-                metalness: 0.88,
-                roughness: 0.28,
-                envMapIntensity: 1.4,
-              }));
-            } else if (name.includes('CarLight_Head')) {
-              obj.material = getUpgraded('CarLight_Head', () => {
-                const hm = new THREE.MeshStandardMaterial({
-                  name: 'CarLight_Head',
-                  color: 0xfff8e6,
-                  emissive: new THREE.Color(0xffe4ad),
-                  emissiveIntensity: 3.4,
-                  roughness: 0.1,
-                });
-                this.headLightMats.push(hm);
-                return hm;
-              });
-            } else if (name.includes('CarLight_Tail')) {
-              obj.material = getUpgraded('CarLight_Tail', () => {
-                const tm = new THREE.MeshStandardMaterial({
-                  name: 'CarLight_Tail',
-                  color: 0xff3b2f,
-                  emissive: new THREE.Color(0xff2a1f),
-                  emissiveIntensity: 3.2,
-                });
-                this.tailLightMats.push(tm);
-                return tm;
-              });
-            } else if (name.includes('CarAccent_Cyan')) {
-              obj.material = getUpgraded('CarAccent_Cyan', () => new THREE.MeshStandardMaterial({
-                name: 'CarAccent_Cyan',
-                color: 0x22f2e2,
-                emissive: new THREE.Color(0x22f2e2),
-                emissiveIntensity: 2.2,
-              }));
-            } else if (name.includes('Tire')) {
-              obj.material = getUpgraded('CarTire_Rubber', () => new THREE.MeshStandardMaterial({
-                name: 'CarTire_Rubber',
-                color: 0x202326,
-                map: tireAlbedo,
-                normalMap: tireNormal,
-                normalScale: new THREE.Vector2(1.85, 1.85),
-                aoMap: tireOrm,
-                aoMapIntensity: 0.85,
-                roughnessMap: tireOrm,
-                roughness: 1.0,
-                metalness: 0.04,
-              }));
-            } else if (name.includes('CarExhaust_Chrome')) {
-              obj.material = getUpgraded('CarExhaust_Chrome', () => new THREE.MeshStandardMaterial({
-                name: 'CarExhaust_Chrome',
-                color: 0xe6eaf0,
-                metalness: 0.96,
-                roughness: 0.14,
-                envMapIntensity: 1.5,
-              }));
-            } else if (name.includes('CarBrake_Disc')) {
-              obj.material = getUpgraded('CarBrake_Disc', () => new THREE.MeshStandardMaterial({
-                name: 'CarBrake_Disc',
-                color: 0x626872,
-                metalness: 0.9,
-                roughness: 0.34,
-                envMapIntensity: 1.1,
-              }));
-            } else if (name.includes('CarBrake_Caliper')) {
-              obj.material = getUpgraded('CarBrake_Caliper', () => new THREE.MeshPhysicalMaterial({
-                name: 'CarBrake_Caliper',
-                color: 0xdc2626,
-                metalness: 0.35,
-                roughness: 0.24,
-                clearcoat: 0.9,
-              }));
-            } else if (name.includes('CarInterior_Dark')) {
-              obj.material = getUpgraded('CarInterior_Dark', () => new THREE.MeshStandardMaterial({
-                name: 'CarInterior_Dark',
-                color: 0x090b0e,
-                metalness: 0.04,
-                roughness: 0.92,
-              }));
-            } else if (name.includes('CarSiren_Red')) {
-              obj.material = getUpgraded('CarSiren_Red', () => {
-                const sm = new THREE.MeshStandardMaterial({
-                  name: 'CarSiren_Red',
-                  color: 0xff2222,
-                  emissive: new THREE.Color(0xff1e1e),
-                  emissiveIntensity: 4.0,
-                });
-                this.sirenMats.red.push(sm);
-                return sm;
-              });
-            } else if (name.includes('CarSiren_Blue')) {
-              obj.material = getUpgraded('CarSiren_Blue', () => {
-                const sm = new THREE.MeshStandardMaterial({
-                  name: 'CarSiren_Blue',
-                  color: 0x2277ff,
-                  emissive: new THREE.Color(0x1f6bff),
-                  emissiveIntensity: 4.0,
-                });
-                this.sirenMats.blue.push(sm);
-                return sm;
-              });
-            } else if (name.includes('CarTrim_Dark')) {
-              obj.material = getUpgraded('CarTrim_Dark', () => new THREE.MeshStandardMaterial({
-                name: 'CarTrim_Dark',
-                color: 0x161a20,
-                metalness: 0.28,
-                roughness: 0.44,
-                envMapIntensity: 0.9,
-              }));
-            } else {
-              m.envMapIntensity = 1.4;
-              applyArcaneRealism(m, script, {
-                rimStrength: 0.28,
-                rimPower: 3.0,
-                shadowTintStrength: 0.18,
-                brushStrength: 0.03,
-                brushTexture: brushTex,
-              });
-            }
+          };
+          phys.customProgramCacheKey = () => 'hero_car_paint_dust_v3';
+          this.activePaintMats.push(phys);
+          created = phys;
+        } else if (isGlass && !orig.map) {
+          created = new THREE.MeshPhysicalMaterial({
+            name: orig.name,
+            color: 0x05090e,
+            metalness: 0.24,
+            roughness: 0.03,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.02,
+            clearcoatNormalMap: rainDropNorm,
+            clearcoatNormalScale: new THREE.Vector2(0.24, 0.24),
+            reflectivity: 1.0,
+            envMapIntensity: 1.85,
+          });
+        } else {
+          const cloned = orig.clone();
+          if (isPrimaryPaint) {
+            cloned.color.setHex(paintHex);
+            this.activePaintMats.push(cloned);
+          } else if (isGlass) {
+            cloned.color.setHex(0x05090e);
+            cloned.roughness = 0.04;
+            cloned.envMapIntensity = 1.6;
+          } else if (isTire) {
+            cloned.roughness = Math.max(0.84, cloned.roughness);
+            cloned.envMapIntensity = 0.48;
+          } else if (isChrome) {
+            cloned.envMapIntensity = 1.45;
+          } else if (isLightHead) {
+            cloned.emissive.setHex(0xffe9be);
+            cloned.emissiveIntensity = 3.2;
+            this.headLightMats.push(cloned);
+          } else if (isLightTail) {
+            cloned.emissive.setHex(0xff2a1f);
+            cloned.emissiveIntensity = 3.0;
+            this.tailLightMats.push(cloned);
+          } else if (isSirenRed) {
+            cloned.color.setHex(0xff2222);
+            cloned.emissive.setHex(0xff1e1e);
+            cloned.emissiveIntensity = 4.2;
+            this.sirenMats.red.push(cloned);
+          } else if (isSirenBlue) {
+            cloned.color.setHex(0x2277ff);
+            cloned.emissive.setHex(0x1f6bff);
+            cloned.emissiveIntensity = 4.2;
+            this.sirenMats.blue.push(cloned);
+          } else if (isCyan) {
+            cloned.color.setHex(skin?.accentHex ?? 0x22f2e2);
+            cloned.emissive.setHex(skin?.accentHex ?? 0x22f2e2);
+            cloned.emissiveIntensity = 2.2;
+          } else if (isDecalOrPlate) {
+            cloned.envMapIntensity = 0.72;
+          } else {
+            cloned.envMapIntensity = 0.95;
+            applyArcaneRealism(cloned, script, {
+              rimStrength: 0.22,
+              rimPower: 3.2,
+              shadowTintStrength: 0.14,
+              brushStrength: 0.02,
+              brushTexture: brushTex,
+            });
+          }
+          created = cloned;
+        }
+        upgradedMats.set(orig.uuid, created);
+        this.modelDisposables.push(created);
+        return created;
+      };
+
+      heroRoot.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+          if (obj.material instanceof THREE.MeshStandardMaterial) {
+            obj.material = getUpgraded(obj.material);
           }
         }
       });
 
-      // Clear old greybox meshes
+      // Clear old meshes
       while (this.bodyGroup.children.length > 0) this.bodyGroup.remove(this.bodyGroup.children[0]);
       for (const oldW of this.wheelMeshes) this.root.remove(oldW);
       this.wheelMeshes = [];
@@ -443,83 +380,24 @@ float carNoise(vec2 p) {
         }
       }
 
-      // Order wheelMeshes to match current vehicle's wheel spec + add coilover struts only on cars!
+      // Order wheelMeshes to match current vehicle's exact wheel spec (no legacy scale distortion!)
       const wheels = this.activeSkin?.wheels ?? this.currentWheels;
       this.currentWheels = wheels;
       this.wheelCompression = wheels.map(() => 0);
-      const isCoupe = !this.activeSkin || this.activeSkin.kind === 'coupe';
-      const strutGeo = new THREE.CylinderGeometry(0.055, 0.055, 0.42, 8);
-      const strutMat = new THREE.MeshStandardMaterial({ color: 0xe6a622, roughness: 0.3, metalness: 0.8 });
-      this.modelDisposables.push(strutGeo, strutMat);
       for (const wo of wheels) {
         const wm = this.root.getObjectByName(wo.name);
         if (wm) {
-          // Beefy wide all-terrain Baja tires filling wheel arches tightly on the hero muscle coupe!
-          if (isCoupe) wm.scale.set(1.26, 1.26, 1.44);
           mergeStaticMeshesByMaterial(wm);
           wm.traverse((o) => {
             if (o instanceof THREE.Mesh && o.name.startsWith('Merged_')) this.modelDisposables.push(o.geometry);
           });
           this.wheelMeshes.push(wm);
         }
-        if (isCoupe) {
-          const strut = new THREE.Mesh(strutGeo, strutMat);
-          strut.position.set(wo.x, wo.y + 0.34, wo.z * 0.80);
-          this.bodyGroup.add(strut);
-        }
       }
 
-      // Rugged beveled off-road hardware on Coupe & Rescue Ambulance
-      const isAmbulance = this.activeSkin?.kind === 'ambulance';
-      if (isAmbulance) {
-        const ambArmor = new THREE.MeshStandardMaterial({ color: 0x26292e, roughness: 0.56, metalness: 0.52 });
-        const ambRust = new THREE.MeshStandardMaterial({ color: 0x5c3c28, roughness: 0.72, metalness: 0.42 });
-        const frontGuard = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 1.82, 8), ambArmor);
-        frontGuard.rotation.x = Math.PI / 2;
-        frontGuard.position.set(2.38, -0.05, 0);
-        const roofTrim = new THREE.Mesh(new THREE.BoxGeometry(2.85, 0.08, 1.78), ambRust);
-        roofTrim.position.set(-0.65, 1.38, 0);
-        this.bodyGroup.add(frontGuard, roofTrim);
-        this.modelDisposables.push(ambArmor, ambRust, frontGuard.geometry, roofTrim.geometry);
-      }
-      if (isCoupe) {
-        const matteArmor = new THREE.MeshStandardMaterial({ color: 0x14171a, roughness: 0.58, metalness: 0.38 });
-        const skidMetal = new THREE.MeshStandardMaterial({ color: 0x3b4147, roughness: 0.36, metalness: 0.84 });
-        const flareGeo = new THREE.TorusGeometry(0.49, 0.058, 8, 18, Math.PI * 0.94);
-        for (const wo of wheels) {
-          const flare = new THREE.Mesh(flareGeo, matteArmor);
-          flare.position.set(wo.x, wo.y + 0.04, wo.z * 1.02);
-          flare.rotation.z = Math.PI * 0.03;
-          flare.scale.set(1.06, 0.98, 0.92);
-          this.bodyGroup.add(flare);
-        }
-        // Shaker hood scoop intake + sleek off-road front bumper bar & skid plate
-        const scoop = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.14, 0.58), matteArmor);
-        scoop.position.set(0.95, 0.40, 0);
-        scoop.rotation.z = -0.04;
-        const scoopLip = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.09, 0.46), skidMetal);
-        scoopLip.position.set(1.38, 0.40, 0);
-        const bullBar = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.22, 1.32), matteArmor);
-        bullBar.position.set(2.22, -0.07, 0);
-        const skid = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.07, 1.24), skidMetal);
-        skid.position.set(2.08, -0.24, 0);
-        skid.rotation.z = 0.42;
-        // Twin angled dark-chrome rear exhaust tailpipes framing the nitro flame
-        const pipeGeo = new THREE.CylinderGeometry(0.085, 0.095, 0.55, 10);
-        pipeGeo.rotateZ(Math.PI / 2);
-        for (const pz of [-0.46, 0.46]) {
-          const pipe = new THREE.Mesh(pipeGeo, skidMetal);
-          pipe.position.set(-2.12, -0.18, pz);
-          this.bodyGroup.add(pipe);
-        }
-        this.bodyGroup.add(scoop, scoopLip, bullBar, skid);
-        this.modelDisposables.push(matteArmor, skidMetal, flareGeo, scoop.geometry, scoopLip.geometry, bullBar.geometry, skid.geometry, pipeGeo);
-      }
-
-      // Batch static body sub-meshes by material (preserves detachable bumper, hood & spoiler!)
+      // Batch static body sub-meshes by material (preserves detachable nodes if present)
       const detachableNames = new Set(['FrontBumper', 'Hood', 'RearSpoiler']);
       mergeStaticMeshesByMaterial(this.bodyGroup, (o) => detachableNames.has(o.name));
-      // Also merge sub-meshes INSIDE each detachable part (FrontBumper 22->2, Hood 9->2, RearSpoiler 7->2)!
       for (const name of detachableNames) {
         const part = this.bodyGroup.getObjectByName(name);
         if (part) mergeStaticMeshesByMaterial(part);
@@ -528,14 +406,14 @@ float carNoise(vec2 p) {
         if (o instanceof THREE.Mesh && o.name.startsWith('Merged_')) this.modelDisposables.push(o.geometry);
       });
 
-      // Re-bind detachable pivots
+      // Re-bind detachable pivots if present
       const bumper = this.bodyGroup.getObjectByName('FrontBumper');
       if (bumper) this.registerDetachable('FrontBumper', bumper, 74, new THREE.Vector3(0.32, 0.24, 1.96));
       const hood = this.bodyGroup.getObjectByName('Hood');
       if (hood) this.registerDetachable('Hood', hood, 44, new THREE.Vector3(1.3, 0.1, 1.4));
       const spoiler = this.bodyGroup.getObjectByName('RearSpoiler');
       if (spoiler) this.registerDetachable('RearSpoiler', spoiler, 40, new THREE.Vector3(0.45, 0.36, 1.94));
-      if (this.activeSkin) this.applySkin(this.activeSkin);
+      if (this.activeSkin) this.applySkin(this.activeSkin, this.paintOverrideHex);
 
       // Add layered fiery exhaust/nitro flame jet (outer blazing orange cone + hot white-yellow core!)
       const flameOuterGeo = new THREE.ConeGeometry(0.24, 1.55, 10);
@@ -637,8 +515,9 @@ float carNoise(vec2 p) {
     }
   }
 
-  applySkin(skin: CarSkinSpec): void {
+  applySkin(skin: CarSkinSpec, paintOverrideHex: number | null = null): void {
     this.activeSkin = skin;
+    this.paintOverrideHex = paintOverrideHex;
     this.maxHP = skin.physics.maxHP;
     this.hp = Math.min(this.maxHP, this.hp <= 0 ? this.maxHP : this.maxHP);
     this.currentWheels = skin.wheels;
@@ -649,27 +528,18 @@ float carNoise(vec2 p) {
     // Swap 3D GLB mesh dynamically if this vehicle uses a different sculpted model!
     if (this.loaderRef && this.scriptRef && skin.modelPath !== this.loadedModelPath) {
       void this.loadHeroModel(this.loaderRef, this.scriptRef, this.brushRef, skin.modelPath);
+      return;
     }
 
-    this.root.traverse((obj) => {
-      if (!(obj instanceof THREE.Mesh) || !(obj.material instanceof THREE.MeshStandardMaterial)) return;
-      const n = obj.material.name || '';
-      if (n.includes('CarPaint_Primary')) {
-        obj.material.color.setHex(skin.primaryHex);
-        obj.material.metalness = skin.metalness;
-        obj.material.roughness = skin.roughness;
-        if (obj.material instanceof THREE.MeshPhysicalMaterial) {
-          obj.material.clearcoat = skin.clearcoat;
-        }
-      } else if (n.includes('CarPaint_Stripe')) {
-        obj.material.color.setHex(skin.stripeHex);
-      } else if (n.includes('CarRim_Bronze')) {
-        obj.material.color.setHex(skin.rimHex);
-      } else if (n.includes('CarAccent_Cyan')) {
-        obj.material.color.setHex(skin.accentHex);
-        obj.material.emissive.setHex(skin.accentHex);
+    const paintHex = paintOverrideHex ?? skin.primaryHex;
+    for (const pm of this.activePaintMats) {
+      pm.color.setHex(paintHex);
+      pm.metalness = skin.metalness;
+      pm.roughness = skin.roughness;
+      if (pm instanceof THREE.MeshPhysicalMaterial) {
+        pm.clearcoat = skin.clearcoat;
       }
-    });
+    }
   }
 
   /** Match lower-body grime & weathering to ALL 8 biomes. */
@@ -1333,12 +1203,12 @@ float carNoise(vec2 p) {
       if (!(obj instanceof THREE.Mesh)) return;
       const mat = obj.material;
       if (mat instanceof THREE.MeshPhysicalMaterial) {
-        if (mat.name.includes('CarPaint_Primary') || mat.name.includes('CarGlass')) {
+        if (mat.name.includes('Paint') || mat.name.includes('Glass') || mat.name.startsWith('Mx_')) {
           mat.clearcoat = enableClearcoat ? 1.0 : 0.0;
           mat.clearcoatNormalMap = enableClearcoat ? this.rainDropNorm : null;
-          mat.envMapIntensity = enableClearcoat ? 2.0 : 1.1;
+          mat.envMapIntensity = enableClearcoat ? 1.65 : 0.95;
           mat.needsUpdate = true;
-        } else if (mat.name.includes('CarBrake_Caliper')) {
+        } else if (mat.name.includes('CarBrake_Caliper') || mat.name.includes('Caliper')) {
           mat.clearcoat = enableClearcoat ? 0.9 : 0.0;
           mat.needsUpdate = true;
         }

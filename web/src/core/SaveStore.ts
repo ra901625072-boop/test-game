@@ -21,6 +21,7 @@ export interface SaveData {
   coins: number;
   unlockedSkins: string[];
   equippedSkin: string;
+  vehiclePaints: Record<string, number>;
   levels: Record<string, LevelProgress>;
   quality: GraphicsQuality;
   qualityMode: QualityMode;
@@ -41,6 +42,7 @@ export function createDefaultSave(): SaveData {
     coins: 0,
     unlockedSkins: ['blaze_muscle'],
     equippedSkin: 'blaze_muscle',
+    vehiclePaints: {},
     levels: {},
     quality: isMob ? 'medium' : 'high',
     qualityMode: 'auto',
@@ -77,6 +79,7 @@ export class SaveStore {
         qualityMode: validMode,
         audio: { ...createDefaultSave().audio, ...(parsed.audio ?? {}) },
         levels: parsed.levels ?? {},
+        vehiclePaints: parsed.vehiclePaints && typeof parsed.vehiclePaints === 'object' ? parsed.vehiclePaints : {},
         unlockedSkins: Array.isArray(parsed.unlockedSkins) && parsed.unlockedSkins.length > 0
           ? parsed.unlockedSkins
           : ['blaze_muscle'],
@@ -168,6 +171,16 @@ export class SaveStore {
   equipSkin(id: string): void {
     if (!this.data.unlockedSkins.includes(id)) return;
     this.data.equippedSkin = id;
+    this.save();
+  }
+
+  getVehiclePaint(id: string): number | null {
+    const val = this.data.vehiclePaints[id];
+    return typeof val === 'number' ? val : null;
+  }
+
+  setVehiclePaint(id: string, hex: number): void {
+    this.data.vehiclePaints[id] = hex;
     this.save();
   }
 

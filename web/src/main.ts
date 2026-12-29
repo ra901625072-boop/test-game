@@ -78,10 +78,27 @@ async function bootstrap(): Promise<void> {
     skipEntry: () => gameLoop.skipEntry(),
     preloadBiomeEnv: (b: typeof heroLevel.biome) => engine.preloadBiomeEnvironment(b),
     openGarage: (open: boolean) => {
-      garage.setActive(open);
       const ov = document.getElementById('ov-garage');
+      const title = document.getElementById('scr-title');
+      const hud = document.getElementById('scr-hud');
+      garage.setActive(open);
       if (ov) ov.classList.toggle('hidden', !open);
+      if (open) {
+        title?.classList.add('hidden');
+        hud?.classList.add('hidden');
+        ui.selectGarageIndex(0);
+      } else {
+        gameLoop.markShadowDirty();
+        const p = gameLoop.getPhase();
+        title?.classList.toggle('hidden', p !== 'title');
+        hud?.classList.toggle('hidden', p === 'title');
+      }
     },
+    selectGarageIndex: (idx: number) => ui.selectGarageIndex(idx),
+    setGaragePreset: (preset: 'hero' | 'side' | 'front' | 'rear' | 'wheel', immediate = true) => {
+      garage.setCameraPreset(preset, immediate);
+    },
+    setGarageSpin: (enabled: boolean) => garage.setAutoSpin(enabled),
     getEntryState: () => ({
       phase: gameLoop.getPhase(),
       entryActive: gameLoop.isEntryActive(),
@@ -102,11 +119,13 @@ async function bootstrap(): Promise<void> {
 
   const gameLoop = new GameLoop(engine, physics, bus, loader);
   await gameLoop.initAssets();
-  gameLoop.vehicle.applySkin(getCarSkin(save.data.equippedSkin));
+  const equippedSkin = getCarSkin(save.data.equippedSkin);
+  const equippedPaint = save.getVehiclePaint(equippedSkin.id);
+  gameLoop.vehicle.applySkin(equippedSkin, equippedPaint);
   gameLoop.vehicle.applyQualityTier(engine.getQuality(), engine.isMobile);
 
   const garage = new GarageScene(canvas, engine.getEnvironmentTexture(), engine.isMobile);
-  await garage.init(loader, getCarSkin(save.data.equippedSkin));
+  await garage.init(loader, equippedSkin, equippedPaint);
 
   const ui = new UIManager(hudRoot, bus, gameLoop, engine, garage, save, audio);
 

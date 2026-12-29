@@ -1,10 +1,10 @@
 import type { DrawTool, EventBus, GamePhase, ResultSummary } from '../core/EventBus.ts';
 import type { AudioEngine } from '../core/AudioEngine.ts';
-import { CAR_SKINS } from '../core/CarSkins.ts';
+import { CAR_SKINS, type VehicleKind } from '../core/CarSkins.ts';
 import type { QualityMode, SaveStore } from '../core/SaveStore.ts';
 import type { Engine } from '../core/Engine.ts';
 import type { GameLoop } from '../gameplay/GameLoop.ts';
-import type { GarageScene } from '../world/GarageScene.ts';
+import type { GarageCamPreset, GarageScene } from '../world/GarageScene.ts';
 import { ALL_LEVELS, PACK_META } from '../world/levels/index.ts';
 import { ENVIRONMENTS, type EnvironmentSpec } from '../world/environments/registry.ts';
 
@@ -45,6 +45,20 @@ const renderStarSvgs = (count: number, total = 3): string =>
   }).join('');
 
 const hexToCss = (hex: number): string => `#${hex.toString(16).padStart(6, '0')}`;
+
+const VEHICLE_SILHOUETTES: Record<VehicleKind, string> = {
+  coupe: '<svg class="veh-sil" viewBox="0 0 64 26" fill="currentColor" aria-hidden="true"><path d="M5 17l3-6h11l7-5h17l8 5 7 2c2 .6 2.5 2 2.5 4v2H54a5 5 0 00-10 0H21a5 5 0 00-10 0H5v-2z"/><circle cx="16" cy="19.5" r="3.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="49" cy="19.5" r="3.6" fill="none" stroke="currentColor" stroke-width="2.1"/></svg>',
+  sedan: '<svg class="veh-sil" viewBox="0 0 64 26" fill="currentColor" aria-hidden="true"><path d="M4 17l2.5-5.5h10l7-5.5h18l7.5 5.5H57l3 3v4.5h-6a5 5 0 00-10 0H21a5 5 0 00-10 0H4V17z"/><circle cx="16" cy="19.5" r="3.5" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="49" cy="19.5" r="3.5" fill="none" stroke="currentColor" stroke-width="2.1"/></svg>',
+  supercar: '<svg class="veh-sil" viewBox="0 0 64 26" fill="currentColor" aria-hidden="true"><path d="M3 18l3-5 10-1 9-5h16l7 4 10 1 3 3v4h-6.5a5 5 0 00-10 0H21a5 5 0 00-10 0H3v-1z"/><path d="M4 11h7l-1-3H5z"/><circle cx="16" cy="19.5" r="3.5" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="49.5" cy="19.5" r="3.7" fill="none" stroke="currentColor" stroke-width="2.1"/></svg>',
+  bike: '<svg class="veh-sil" viewBox="0 0 64 26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="16" cy="18.5" r="5"/><circle cx="48" cy="18.5" r="5"/><path d="M16 18.5l8-7h12l7-4 5 11M22 11.5l-4-3h-5M36 11.5l4-5h4M24 18.5h12" fill="none"/></svg>',
+  tractor: '<svg class="veh-sil" viewBox="0 0 64 26" fill="currentColor" aria-hidden="true"><path d="M8 15V4h18v11h14l2-6h2v6h10l3 4v1H51a4.5 4.5 0 00-9 0H28a7.5 7.5 0 00-15 0H8v-5z"/><circle cx="20.5" cy="17.5" r="6.2" fill="none" stroke="currentColor" stroke-width="2.3"/><circle cx="46.5" cy="19.5" r="3.8" fill="none" stroke="currentColor" stroke-width="2.1"/></svg>',
+  ambulance: '<svg class="veh-sil" viewBox="0 0 64 26" fill="currentColor" aria-hidden="true"><path d="M4 6h33v13h-3.5a4.5 4.5 0 00-9 0H20a4.5 4.5 0 00-9 0H4V6zm34 3h10l7 5v5h-4a4.5 4.5 0 00-9 0h-4V9z"/><path d="M40 5h7v2.5h-7z"/><circle cx="15.5" cy="19.5" r="3.5" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="46.5" cy="19.5" r="3.5" fill="none" stroke="currentColor" stroke-width="2.1"/></svg>',
+  monster: '<svg class="veh-sil" viewBox="0 0 64 26" fill="currentColor" aria-hidden="true"><path d="M10 11l3-6h24l5 5h12l2 4H10v-3z"/><circle cx="18" cy="18.2" r="5.8" fill="none" stroke="currentColor" stroke-width="2.8"/><circle cx="46" cy="18.2" r="5.8" fill="none" stroke="currentColor" stroke-width="2.8"/><path d="M18 12.5V11m28 1.5V11" stroke="currentColor" stroke-width="2.2"/></svg>',
+};
+
+const ICO_LOCK = '<svg class="veh-badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 018 0v4"/></svg>';
+const ICO_CHECK = '<svg class="veh-badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
+const ICO_BOLT = '<svg class="svg-ico" style="width:11px;height:11px;" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/></svg>';
 
 type OverlayMode = 'none' | 'environments' | 'levels' | 'pause' | 'garage' | 'settings';
 
@@ -100,6 +114,11 @@ export class UIManager {
   public stepGarage(dir: -1 | 1): void {
     this.garageIndex = (this.garageIndex + dir + CAR_SKINS.length) % CAR_SKINS.length;
     this.audio.playClick();
+    this.refreshGarage();
+  }
+
+  public selectGarageIndex(idx: number): void {
+    this.garageIndex = ((idx % CAR_SKINS.length) + CAR_SKINS.length) % CAR_SKINS.length;
     this.refreshGarage();
   }
 
@@ -390,43 +409,84 @@ export class UIManager {
 
           <div class="settings-divider"></div>
 
-          <div class="settings-group" style="display:flex;justify-content:center;">
+          <div class="settings-group" style="display:flex;flex-direction:column;align-items:center;gap:10px;">
             <button class="btn btn-sm btn-danger-text" id="set-reset">${ICO.trash}<span>Reset progress</span></button>
+            <div class="settings-credit">3D vehicle bases: vinish.dev (CC BY 4.0)</div>
           </div>
         </div>
       </div>
 
-      <!-- 3D GARAGE (Full-width sleek low-profile showroom dock!) -->
+      <!-- 3D GARAGE SHOWROOM (Full-viewport turntable + sleek motorsport dock!) -->
       <div class="garage-hud hidden" id="ov-garage" aria-label="Vehicle Garage">
         <div class="garage-top">
-          <button class="garage-back" id="btn-garage-back">${ICO.back}<span>Back</span></button>
-          <div class="garage-index">Garage &nbsp;/&nbsp; <span id="gar-index-label">01 of 06</span></div>
-          <div class="garage-wallet" id="gar-coins">${ICO.coin}<span>0</span></div>
+          <div class="garage-top-left">
+            <button class="garage-back" id="btn-garage-back">${ICO.back}<span>Back</span></button>
+          </div>
+          <div class="garage-index">
+            <span class="garage-index-kicker">SHOWROOM</span>
+            <span class="garage-index-sep">/</span>
+            <span id="gar-index-label" class="tabular">01 OF 07</span>
+          </div>
+          <div class="garage-top-right">
+            <div class="gar-cam-bar" role="group" aria-label="Camera views">
+              <button class="gar-cam-btn active" data-preset="hero">3/4</button>
+              <button class="gar-cam-btn" data-preset="side">SIDE</button>
+              <button class="gar-cam-btn" data-preset="front">FRONT</button>
+              <button class="gar-cam-btn" data-preset="rear">REAR</button>
+              <button class="gar-cam-btn" data-preset="wheel">WHEEL</button>
+              <button class="gar-cam-btn gar-spin-btn active" id="gar-spin-toggle" aria-pressed="true" title="Toggle auto turntable spin">SPIN</button>
+            </div>
+            <div class="garage-wallet" id="gar-coins">${ICO.coin}<span>0</span></div>
+          </div>
         </div>
+
+        <button class="gar-side-arrow gar-side-prev" id="gar-prev" aria-label="Previous vehicle">${ICO.chevL}</button>
+        <button class="gar-side-arrow gar-side-next" id="gar-next" aria-label="Next vehicle">${ICO.chevR}</button>
+
         <div class="garage-dock">
           <div class="garage-meta-left">
-            <div class="garage-cat" id="gar-cat">Muscle</div>
-            <div class="garage-name-row">
-              <span class="garage-swatch-inline" id="gar-swatch-inline" aria-hidden="true"></span>
-              <div class="garage-name" id="gar-name">Stunt Coupe</div>
+            <div class="garage-cat-row">
+              <span class="garage-cat" id="gar-cat">Muscle</span>
+              <span class="garage-ability-pill" id="gar-ability-pill">${ICO_BOLT}<span id="gar-ability-name">Balanced Drift</span></span>
             </div>
-            <div class="garage-ability" id="gar-ability">Balanced Drift &mdash; Crisp launch &amp; steady landings.</div>
+            <div class="garage-name" id="gar-name">Stunt Coupe</div>
+            <div class="garage-ability" id="gar-ability">Crisp launch, predictable air pitch &amp; steady landings.</div>
+            <div class="garage-paint-row">
+              <span class="garage-paint-label">PAINT</span>
+              <div class="paint-swatch-row" id="gar-paint-swatches" role="radiogroup" aria-label="Factory paint finish"></div>
+              <span class="garage-paint-name" id="gar-paint-name">Burnt Orange</span>
+            </div>
+          </div>
+
+          <div class="garage-vehicle-strip-wrap">
+            <div class="garage-vehicle-strip" id="gar-vehicles" role="tablist" aria-label="Vehicles"></div>
+          </div>
+
+          <div class="garage-right-col">
             <div class="garage-stats">
-              <div class="gar-stat"><span>SPD</span><div class="gar-bar"><div class="gar-bar-fill" id="gar-stat-spd"></div></div></div>
-              <div class="gar-stat"><span>ARMOR</span><div class="gar-bar"><div class="gar-bar-fill" id="gar-stat-arm"></div></div></div>
-              <div class="gar-stat"><span>GRIP</span><div class="gar-bar"><div class="gar-bar-fill" id="gar-stat-grp"></div></div></div>
+              <div class="gar-stat">
+                <span class="gar-stat-lbl">SPD</span>
+                <div class="gar-bar"><div class="gar-bar-fill" id="gar-stat-spd"></div></div>
+                <span class="gar-stat-val tabular" id="gar-val-spd">68</span>
+                <span class="gar-stat-delta tabular" id="gar-dlt-spd"></span>
+              </div>
+              <div class="gar-stat">
+                <span class="gar-stat-lbl">ARM</span>
+                <div class="gar-bar"><div class="gar-bar-fill" id="gar-stat-arm"></div></div>
+                <span class="gar-stat-val tabular" id="gar-val-arm">52</span>
+                <span class="gar-stat-delta tabular" id="gar-dlt-arm"></span>
+              </div>
+              <div class="gar-stat">
+                <span class="gar-stat-lbl">GRP</span>
+                <div class="gar-bar"><div class="gar-bar-fill" id="gar-stat-grp"></div></div>
+                <span class="gar-stat-val tabular" id="gar-val-grp">64</span>
+                <span class="gar-stat-delta tabular" id="gar-dlt-grp"></span>
+              </div>
             </div>
-          </div>
-
-          <div class="garage-picker">
-            <button class="btn btn-quiet btn-icon" id="gar-prev" aria-label="Previous car">${ICO.chevL}</button>
-            <div class="swatch-row" id="gar-swatches" role="tablist" aria-label="Car liveries"></div>
-            <button class="btn btn-quiet btn-icon" id="gar-next" aria-label="Next car">${ICO.chevR}</button>
-          </div>
-
-          <div class="garage-action-col">
-            <button class="btn btn-primary" id="gar-action" style="min-width:168px;">EQUIPPED</button>
-            <div class="garage-hint">Drag to orbit &middot; &larr; &rarr; keys</div>
+            <div class="garage-action-col">
+              <button class="btn btn-primary gar-cta-btn" id="gar-action">EQUIPPED</button>
+              <div class="garage-hint" id="gar-hint">Drag &middot; Scroll &middot; &larr; &rarr; keys</div>
+            </div>
           </div>
         </div>
       </div>
@@ -525,10 +585,30 @@ export class UIManager {
     // Garage actions
     click('gar-prev', () => this.stepGarage(-1));
     click('gar-next', () => this.stepGarage(1));
+    this.root.querySelectorAll<HTMLButtonElement>('.gar-cam-btn[data-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.audio.unlock();
+        this.audio.playClick();
+        const preset = btn.dataset.preset as GarageCamPreset;
+        this.garage.setCameraPreset(preset, false);
+        this.root.querySelectorAll<HTMLButtonElement>('.gar-cam-btn[data-preset]').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+      });
+    });
+    const spinBtn = this.q('gar-spin-toggle');
+    spinBtn.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playClick();
+      const next = !this.garage.isAutoSpin();
+      this.garage.setAutoSpin(next);
+      spinBtn.classList.toggle('active', next);
+      spinBtn.setAttribute('aria-pressed', String(next));
+    });
     click('gar-action', () => {
       const skin = CAR_SKINS[this.garageIndex];
       if (this.save.unlockSkin(skin.id, skin.price)) {
-        this.loop.vehicle.applySkin(skin);
+        this.loop.vehicle.applySkin(skin, this.save.getVehiclePaint(skin.id));
         const lvl = this.loop.getCurrentLevel();
         if (lvl && (this.loop.getPhase() === 'title' || this.loop.getPhase() === 'draw')) {
           this.loop.vehicle.reset(lvl.spawn.x, lvl.spawn.y - 1.24 + skin.physics.bodyOffsetY, lvl.launchSpeedMps);
@@ -1048,6 +1128,7 @@ export class UIManager {
 
   private closeGarage(): void {
     this.garage.setActive(false);
+    this.loop.markShadowDirty();
     this.setOverlay('none');
     const p = this.loop.getPhase();
     this.q('scr-title').classList.toggle('hidden', p !== 'title');
@@ -1056,51 +1137,127 @@ export class UIManager {
 
   private refreshGarage(): void {
     const skin = CAR_SKINS[this.garageIndex];
-    this.garage.applySkin(skin);
-    this.q('gar-index-label').textContent = `${String(this.garageIndex + 1).padStart(2, '0')} of ${String(CAR_SKINS.length).padStart(2, '0')}`;
+    const equipped = CAR_SKINS.find((s) => s.id === this.save.data.equippedSkin) ?? CAR_SKINS[0];
+    const savedPaint = this.save.getVehiclePaint(skin.id);
+    const activePaintHex = savedPaint ?? skin.primaryHex;
+    this.garage.applySkin(skin, activePaintHex);
+
+    this.q('gar-index-label').textContent = `${String(this.garageIndex + 1).padStart(2, '0')} OF ${String(CAR_SKINS.length).padStart(2, '0')}`;
     this.q('gar-cat').textContent = skin.category;
+    this.q('gar-ability-name').textContent = skin.abilityName;
     this.q('gar-name').textContent = skin.name;
-    this.q('gar-ability').textContent = `${skin.abilityName} — ${skin.abilityDesc}`;
-    this.q('gar-stat-spd').style.width = `${skin.ratings.speed}%`;
-    this.q('gar-stat-arm').style.width = `${skin.ratings.armor}%`;
-    this.q('gar-stat-grp').style.width = `${skin.ratings.grip}%`;
-    this.q('gar-swatch-inline').style.background = hexToCss(skin.primaryHex);
+    this.q('gar-ability').textContent = skin.abilityDesc;
     this.q('gar-coins').innerHTML = `${ICO.coin}<span>${this.save.data.coins.toLocaleString()}</span>`;
 
-    const swatches = this.q('gar-swatches');
-    swatches.innerHTML = '';
-    CAR_SKINS.forEach((s, idx) => {
+    // Numeric stat bars with live delta vs currently equipped vehicle!
+    const setStat = (key: 'spd' | 'arm' | 'grp', val: number, eqVal: number) => {
+      this.q(`gar-stat-${key}`).style.width = `${val}%`;
+      this.q(`gar-val-${key}`).textContent = String(val);
+      const d = val - eqVal;
+      const dEl = this.q(`gar-dlt-${key}`);
+      if (skin.id === equipped.id || d === 0) {
+        dEl.textContent = '';
+        dEl.className = 'gar-stat-delta tabular';
+      } else {
+        dEl.textContent = d > 0 ? `+${d}` : String(d);
+        dEl.className = `gar-stat-delta tabular ${d > 0 ? 'pos' : 'neg'}`;
+      }
+    };
+    setStat('spd', skin.ratings.speed, equipped.ratings.speed);
+    setStat('arm', skin.ratings.armor, equipped.ratings.armor);
+    setStat('grp', skin.ratings.grip, equipped.ratings.grip);
+
+    // Live Factory Paint swatches for the active vehicle
+    const paintRow = this.q('gar-paint-swatches');
+    paintRow.innerHTML = '';
+    const activeSwatch = skin.paintSwatches.find((p) => p.hex === activePaintHex) ?? skin.paintSwatches[0];
+    this.q('gar-paint-name').textContent = activeSwatch?.name ?? 'Custom';
+    skin.paintSwatches.forEach((sw) => {
       const dot = document.createElement('button');
-      dot.className = `swatch-dot ${idx === this.garageIndex ? 'active' : ''}`;
-      dot.style.background = hexToCss(s.primaryHex);
-      dot.setAttribute('role', 'tab');
-      dot.setAttribute('aria-selected', String(idx === this.garageIndex));
-      dot.setAttribute('aria-label', s.name);
-      dot.setAttribute('title', s.name);
+      const isSelected = sw.hex === activePaintHex;
+      dot.className = `paint-dot ${isSelected ? 'active' : ''}`;
+      dot.style.background = hexToCss(sw.hex);
+      dot.setAttribute('role', 'radio');
+      dot.setAttribute('aria-checked', String(isSelected));
+      dot.setAttribute('aria-label', `${sw.name} paint`);
+      dot.setAttribute('title', sw.name);
       dot.addEventListener('click', () => {
+        this.audio.unlock();
+        this.audio.playClick();
+        this.save.setVehiclePaint(skin.id, sw.hex);
+        this.garage.setPaintOverride(sw.hex);
+        if (this.save.data.equippedSkin === skin.id) {
+          this.loop.vehicle.applySkin(skin, sw.hex);
+        }
+        this.q('gar-paint-name').textContent = sw.name;
+        paintRow.querySelectorAll('.paint-dot').forEach((el) => {
+          const on = el === dot;
+          el.classList.toggle('active', on);
+          el.setAttribute('aria-checked', String(on));
+        });
+        // Update matching card accent stripe inside vehicle strip
+        const cardStripe = this.root.querySelector<HTMLElement>(`.gar-veh-card[data-idx="${this.garageIndex}"] .gar-veh-stripe`);
+        if (cardStripe) cardStripe.style.background = hexToCss(sw.hex);
+      });
+      paintRow.appendChild(dot);
+    });
+
+    // 7-Vehicle silhouette selector strip!
+    const strip = this.q('gar-vehicles');
+    strip.innerHTML = '';
+    CAR_SKINS.forEach((s, idx) => {
+      const unlocked = this.save.data.unlockedSkins.includes(s.id);
+      const isEq = this.save.data.equippedSkin === s.id;
+      const card = document.createElement('button');
+      card.className = `gar-veh-card ${idx === this.garageIndex ? 'active' : ''} ${unlocked ? 'unlocked' : 'locked'} ${isEq ? 'equipped' : ''}`;
+      card.dataset.idx = String(idx);
+      card.setAttribute('role', 'tab');
+      card.setAttribute('aria-selected', String(idx === this.garageIndex));
+      card.setAttribute('aria-label', s.name);
+      const cardPaint = this.save.getVehiclePaint(s.id) ?? s.primaryHex;
+      const statusBadge = isEq
+        ? `<span class="gar-veh-badge is-eq" title="Equipped">${ICO_CHECK}</span>`
+        : unlocked
+          ? ''
+          : `<span class="gar-veh-badge is-lock" title="Locked · ${s.price} coins">${ICO_LOCK}</span>`;
+      card.innerHTML = `
+        <span class="gar-veh-stripe" style="background:${hexToCss(cardPaint)};"></span>
+        ${statusBadge}
+        ${VEHICLE_SILHOUETTES[s.kind]}
+        <span class="gar-veh-lbl">${s.shortName}</span>
+      `;
+      card.addEventListener('click', () => {
         this.audio.unlock();
         this.audio.playClick();
         this.garageIndex = idx;
         this.refreshGarage();
       });
-      swatches.appendChild(dot);
+      strip.appendChild(card);
     });
 
+    // CTA button & affordability note
     const btn = this.q('gar-action') as HTMLButtonElement;
+    const hint = this.q('gar-hint');
     const unlocked = this.save.data.unlockedSkins.includes(skin.id);
-    btn.classList.remove('btn-primary', 'btn-ok');
+    btn.classList.remove('btn-primary', 'btn-ok', 'btn-short');
     if (this.save.data.equippedSkin === skin.id) {
       btn.classList.add('btn-ok');
       btn.textContent = 'EQUIPPED';
       btn.disabled = true;
+      hint.textContent = 'Drag · Scroll · ← → keys';
     } else if (unlocked) {
       btn.classList.add('btn-primary');
-      btn.textContent = 'EQUIP LIVERY';
+      btn.textContent = 'EQUIP VEHICLE';
       btn.disabled = false;
+      hint.textContent = 'Ready · ← → keys';
     } else {
-      btn.classList.add('btn-primary');
+      const canAfford = this.save.data.coins >= skin.price;
+      btn.classList.add(canAfford ? 'btn-primary' : 'btn-short');
       btn.innerHTML = `${ICO.coin}<span>UNLOCK &middot; ${skin.price}</span>`;
       btn.disabled = false;
+      hint.textContent = canAfford
+        ? `${(this.save.data.coins - skin.price).toLocaleString()} coins left`
+        : `Need ${(skin.price - this.save.data.coins).toLocaleString()} more coins`;
     }
   }
 
