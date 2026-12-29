@@ -83,6 +83,18 @@ export class VehicleRig {
   private currentWheels: WheelSpec[] = WHEEL_OFFSETS.map((w) => ({ ...w, radius: VEHICLE_CONSTANTS.wheelRadius }));
   private autoBoostCooldown = 0;
   private sirenMats: { red: THREE.MeshStandardMaterial[]; blue: THREE.MeshStandardMaterial[] } = { red: [], blue: [] };
+  private rainDropNorm: THREE.DataTexture | null = null;
+  private carAoTex: THREE.CanvasTexture | null = null;
+  private modelDisposables: Array<{ dispose: () => void }> = [];
+  private lastClearcoatEnabled: boolean | null = null;
+  private scratchRay: RAPIER.Ray | null = null;
+  // Secondary chassis weight-transfer visual springs (zero effect on Rapier physics!)
+  private chassisPitch = 0;
+  private chassisPitchVel = 0;
+  private chassisHeave = 0;
+  private chassisHeaveVel = 0;
+  private prevVisSpeed = 0;
+  private prevVisGrounded = 4;
 
   // Reusable scratch objects (zero per-frame allocations)
   private readonly tmpVec = new THREE.Vector3();
@@ -109,6 +121,79 @@ export class VehicleRig {
     this.createPhysicsBody();
   }
 
+  private getOrCreateRainDropNormalMap(): THREE.DataTexture {
+    if (this.rainDropNorm) return this.rainDropNorm;
+    const sz = 256;
+    const h = new Float32Array(sz * sz);
+    for (let i = 0; i < 220; i++) {
+      const cx = (i * 73) % sz;
+      const cy = (i * 137) % sz;
+      const r = 1.6 + (i % 4) * 1.1;
+      const ri = Math.ceil(r) + 1;
+      for (let dy = -ri; dy <= ri; dy++) {
+        for (let dx = -ri; dx <= ri; dx++) {
+          const d = Math.hypot(dx, dy);
+          if (d < r) {
+            const px = (cx + dx + sz) % sz;
+            const py = (cy + dy + sz) % sz;
+            const dome = Math.sqrt(Math.max(0, 1 - (d / r) * (d / r)));
+            if (dome > h[py * sz + px]) h[py * sz + px] = dome;
+          }
+        }
+      }
+    }
+    const nData = new Uint8Array(sz * sz * 4);
+    for (let y = 0; y < sz; y++) {
+      for (let x = 0; x < sz; x++) {
+        const l = h[y * sz + ((x - 1 + sz) % sz)];
+        const rt = h[y * sz + ((x + 1) % sz)];
+        const u = h[((y - 1 + sz) % sz) * sz + x];
+        const dn = h[((y + 1) % sz) * sz + x];
+        const nx = (l - rt) * 2.2;
+        const ny = (u - dn) * 2.2;
+        const len = Math.hypot(nx, ny, 1) || 1;
+        const idx = (y * sz + x) * 4;
+        nData[idx] = Math.round(((nx / len) * 0.5 + 0.5) * 255);
+        nData[idx + 1] = Math.round(((ny / len) * 0.5 + 0.5) * 255);
+        nData[idx + 2] = Math.round(((1 / len) * 0.5 + 0.5) * 255);
+        nData[idx + 3] = 255;
+      }
+    }
+    const dt = new THREE.DataTexture(nData, sz, sz, THREE.RGBAFormat);
+    dt.colorSpace = THREE.NoColorSpace;
+    dt.wrapS = THREE.RepeatWrapping;
+    dt.wrapT = THREE.RepeatWrapping;
+    dt.repeat.set(3, 3);
+    dt.needsUpdate = true;
+    this.rainDropNorm = dt;
+    return dt;
+  }
+
+  private getOrCreateCarAoTexture(): THREE.CanvasTexture {
+    if (this.carAoTex) return this.carAoTex;
+    const aoC = document.createElement('canvas');
+    aoC.width = 128;
+    aoC.height = 64;
+    const aCtx = aoC.getContext('2d')!;
+    const ag = aCtx.createRadialGradient(64, 32, 6, 64, 32, 60);
+    ag.addColorStop(0.0, 'rgba(3, 6, 8, 0.78)');
+    ag.addColorStop(0.55, 'rgba(3, 6, 8, 0.38)');
+    ag.addColorStop(1.0, 'rgba(3, 6, 8, 0.0)');
+    aCtx.fillStyle = ag;
+    aCtx.fillRect(0, 0, 128, 64);
+    const tex = new THREE.CanvasTexture(aoC);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.carAoTex = tex;
+    return tex;
+  }
+
+  private disposeModelResources(): void {
+    for (let i = 0; i < this.modelDisposables.length; i++) {
+      this.modelDisposables[i].dispose();
+    }
+    this.modelDisposables = [];
+  }
+
   async loadHeroModel(loader: AssetLoader, script: BiomeColorScript, brushTex: THREE.Texture | null, modelPath = './assets/models/stunt_car_hero.glb'): Promise<void> {
     this.loaderRef = loader;
     this.scriptRef = script;
@@ -118,59 +203,17 @@ export class VehicleRig {
       const gltf = await loader.loadGLTF(modelPath);
       if (token !== this.modelLoadToken) return;
       this.loadedModelPath = modelPath;
+      this.disposeModelResources();
+      this.lastClearcoatEnabled = null;
       const heroRoot = gltf.scene.clone(true);
       this.sirenMats = { red: [], blue: [] };
 
-      // Procedural wet raindrop micro-bead normal map (NoColorSpace!) for clearcoat droplets on car paint & glass!
-      const createDropNormalMap = (sz = 256): THREE.DataTexture => {
-        const h = new Float32Array(sz * sz);
-        for (let i = 0; i < 220; i++) {
-          const cx = ((i * 73) % sz);
-          const cy = ((i * 137) % sz);
-          const r = 1.6 + (i % 4) * 1.1;
-          const ri = Math.ceil(r) + 1;
-          for (let dy = -ri; dy <= ri; dy++) {
-            for (let dx = -ri; dx <= ri; dx++) {
-              const d = Math.hypot(dx, dy);
-              if (d < r) {
-                const px = (cx + dx + sz) % sz;
-                const py = (cy + dy + sz) % sz;
-                const dome = Math.sqrt(Math.max(0, 1 - (d / r) * (d / r)));
-                if (dome > h[py * sz + px]) h[py * sz + px] = dome;
-              }
-            }
-          }
-        }
-        const nData = new Uint8Array(sz * sz * 4);
-        for (let y = 0; y < sz; y++) {
-          for (let x = 0; x < sz; x++) {
-            const l = h[y * sz + ((x - 1 + sz) % sz)];
-            const rt = h[y * sz + ((x + 1) % sz)];
-            const u = h[((y - 1 + sz) % sz) * sz + x];
-            const dn = h[((y + 1) % sz) * sz + x];
-            const nx = (l - rt) * 2.2;
-            const ny = (u - dn) * 2.2;
-            const len = Math.hypot(nx, ny, 1) || 1;
-            const idx = (y * sz + x) * 4;
-            nData[idx] = Math.round(((nx / len) * 0.5 + 0.5) * 255);
-            nData[idx + 1] = Math.round(((ny / len) * 0.5 + 0.5) * 255);
-            nData[idx + 2] = Math.round(((1 / len) * 0.5 + 0.5) * 255);
-            nData[idx + 3] = 255;
-          }
-        }
-        const dt = new THREE.DataTexture(nData, sz, sz, THREE.RGBAFormat);
-        dt.colorSpace = THREE.NoColorSpace;
-        dt.wrapS = THREE.RepeatWrapping;
-        dt.wrapT = THREE.RepeatWrapping;
-        dt.repeat.set(3, 3);
-        dt.needsUpdate = true;
-        return dt;
-      };
-      const rainDropNorm = createDropNormalMap(256);
+      const rainDropNorm = this.getOrCreateRainDropNormalMap();
 
       // Upgrade & deduplicate materials by name so identical parts share 1 GPU material & merge cleanly (T3)
       const tireAlbedo = loader.loadTexture('./assets/textures/hyper/T_Tire_Albedo.png', true, 1);
       const tireNormal = loader.loadTexture('./assets/textures/hyper/T_Tire_Normal.png', false, 1);
+      const tireOrm = loader.loadORM('./assets/textures/hyper/T_Tire_ORM.webp', 1);
       this.tailLightMats = [];
       this.headLightMats = [];
       const upgradedMats = new Map<string, THREE.Material>();
@@ -179,6 +222,7 @@ export class VehicleRig {
         if (!hit) {
           hit = make();
           upgradedMats.set(key, hit);
+          this.modelDisposables.push(hit);
         }
         return hit;
       };
@@ -297,12 +341,15 @@ float carNoise(vec2 p) {
             } else if (name.includes('Tire')) {
               obj.material = getUpgraded('CarTire_Rubber', () => new THREE.MeshStandardMaterial({
                 name: 'CarTire_Rubber',
-                color: 0x1e2124,
+                color: 0x202326,
                 map: tireAlbedo,
                 normalMap: tireNormal,
                 normalScale: new THREE.Vector2(1.85, 1.85),
-                roughness: 0.72,
-                metalness: 0.06,
+                aoMap: tireOrm,
+                aoMapIntensity: 0.85,
+                roughnessMap: tireOrm,
+                roughness: 1.0,
+                metalness: 0.04,
               }));
             } else if (name.includes('CarExhaust_Chrome')) {
               obj.material = getUpgraded('CarExhaust_Chrome', () => new THREE.MeshStandardMaterial({
@@ -403,12 +450,16 @@ float carNoise(vec2 p) {
       const isCoupe = !this.activeSkin || this.activeSkin.kind === 'coupe';
       const strutGeo = new THREE.CylinderGeometry(0.055, 0.055, 0.42, 8);
       const strutMat = new THREE.MeshStandardMaterial({ color: 0xe6a622, roughness: 0.3, metalness: 0.8 });
+      this.modelDisposables.push(strutGeo, strutMat);
       for (const wo of wheels) {
         const wm = this.root.getObjectByName(wo.name);
         if (wm) {
           // Beefy wide all-terrain Baja tires filling wheel arches tightly on the hero muscle coupe!
           if (isCoupe) wm.scale.set(1.26, 1.26, 1.44);
           mergeStaticMeshesByMaterial(wm);
+          wm.traverse((o) => {
+            if (o instanceof THREE.Mesh && o.name.startsWith('Merged_')) this.modelDisposables.push(o.geometry);
+          });
           this.wheelMeshes.push(wm);
         }
         if (isCoupe) {
@@ -429,6 +480,7 @@ float carNoise(vec2 p) {
         const roofTrim = new THREE.Mesh(new THREE.BoxGeometry(2.85, 0.08, 1.78), ambRust);
         roofTrim.position.set(-0.65, 1.38, 0);
         this.bodyGroup.add(frontGuard, roofTrim);
+        this.modelDisposables.push(ambArmor, ambRust, frontGuard.geometry, roofTrim.geometry);
       }
       if (isCoupe) {
         const matteArmor = new THREE.MeshStandardMaterial({ color: 0x14171a, roughness: 0.58, metalness: 0.38 });
@@ -461,11 +513,20 @@ float carNoise(vec2 p) {
           this.bodyGroup.add(pipe);
         }
         this.bodyGroup.add(scoop, scoopLip, bullBar, skid);
+        this.modelDisposables.push(matteArmor, skidMetal, flareGeo, scoop.geometry, scoopLip.geometry, bullBar.geometry, skid.geometry, pipeGeo);
       }
 
       // Batch static body sub-meshes by material (preserves detachable bumper, hood & spoiler!)
       const detachableNames = new Set(['FrontBumper', 'Hood', 'RearSpoiler']);
       mergeStaticMeshesByMaterial(this.bodyGroup, (o) => detachableNames.has(o.name));
+      // Also merge sub-meshes INSIDE each detachable part (FrontBumper 22->2, Hood 9->2, RearSpoiler 7->2)!
+      for (const name of detachableNames) {
+        const part = this.bodyGroup.getObjectByName(name);
+        if (part) mergeStaticMeshesByMaterial(part);
+      }
+      this.bodyGroup.traverse((o) => {
+        if (o instanceof THREE.Mesh && o.name.startsWith('Merged_')) this.modelDisposables.push(o.geometry);
+      });
 
       // Re-bind detachable pivots
       const bumper = this.bodyGroup.getObjectByName('FrontBumper');
@@ -502,6 +563,7 @@ float carNoise(vec2 p) {
       this.exhaustFlame.add(flameCore);
       this.exhaustFlame.visible = false;
       this.bodyGroup.add(this.exhaustFlame);
+      this.modelDisposables.push(flameOuterGeo, flameOuterMat, flameCoreGeo, flameCoreMat);
 
       // Add soft Fresnel-feathered volumetric headlight mist cones projecting ahead (+X)!
       const beamGeo = new THREE.ConeGeometry(0.95, 5.2, 18, 1, true);
@@ -547,24 +609,13 @@ float carNoise(vec2 p) {
         beam.rotation.z = -0.05;
         this.bodyGroup.add(beam);
       }
+      this.modelDisposables.push(beamGeo, beamMat);
 
-      // Grounded soft radial Contact AO shadow underneath hero car chassis & tires!
-      const aoC = document.createElement('canvas');
-      aoC.width = 128;
-      aoC.height = 64;
-      const aCtx = aoC.getContext('2d')!;
-      const ag = aCtx.createRadialGradient(64, 32, 6, 64, 32, 60);
-      ag.addColorStop(0.0, 'rgba(3, 6, 8, 0.78)');
-      ag.addColorStop(0.55, 'rgba(3, 6, 8, 0.38)');
-      ag.addColorStop(1.0, 'rgba(3, 6, 8, 0.0)');
-      aCtx.fillStyle = ag;
-      aCtx.fillRect(0, 0, 128, 64);
-      const carAoTex = new THREE.CanvasTexture(aoC);
-      carAoTex.colorSpace = THREE.SRGBColorSpace;
-      const carAo = new THREE.Mesh(
-        new THREE.PlaneGeometry(5.6, 2.9),
-        new THREE.MeshBasicMaterial({ map: carAoTex, transparent: true, opacity: 0.94, depthWrite: false }),
-      );
+      // Grounded soft radial Contact AO shadow underneath hero car chassis & tires (cached texture!)
+      const carAoTex = this.getOrCreateCarAoTexture();
+      const carAoGeo = new THREE.PlaneGeometry(5.6, 2.9);
+      const carAoMat = new THREE.MeshBasicMaterial({ map: carAoTex, transparent: true, opacity: 0.94, depthWrite: false });
+      const carAo = new THREE.Mesh(carAoGeo, carAoMat);
       carAo.rotation.x = -Math.PI / 2;
       carAo.position.set(0, -0.62, 0);
       carAo.userData.skipGTAO = true;
@@ -580,6 +631,7 @@ float carNoise(vec2 p) {
         tAo.userData.skipGTAO = true;
         this.bodyGroup.add(tAo);
       }
+      this.modelDisposables.push(carAoGeo, carAoMat, tireAoGeo, tireAoMat);
     } catch (err) {
       console.warn('Hero GLB load fallback to greybox car:', err);
     }
@@ -620,14 +672,38 @@ float carNoise(vec2 p) {
     });
   }
 
-  /** Match lower-body grime & dust to active biome (wet dark mud in Rainforest, dry tan silt in Desert). */
-  setBiomeWeathering(mode: 'desert' | 'rainforest'): void {
-    if (mode === 'desert') {
-      this.grimeColorUniform.value.setRGB(0.54, 0.40, 0.25);
-      this.grimeStrengthUniform.value = 1.25;
-    } else {
-      this.grimeColorUniform.value.setRGB(0.11, 0.085, 0.06);
-      this.grimeStrengthUniform.value = 1.0;
+  /** Match lower-body grime & weathering to ALL 8 biomes. */
+  setBiomeWeathering(biome: string): void {
+    switch (biome) {
+      case 'hot_desert':
+        this.grimeColorUniform.value.setRGB(0.58, 0.42, 0.25);
+        this.grimeStrengthUniform.value = 1.32;
+        break;
+      case 'savanna':
+        this.grimeColorUniform.value.setRGB(0.52, 0.39, 0.22);
+        this.grimeStrengthUniform.value = 1.15;
+        break;
+      case 'alpine':
+        this.grimeColorUniform.value.setRGB(0.84, 0.89, 0.94);
+        this.grimeStrengthUniform.value = 1.05;
+        break;
+      case 'mangrove':
+        this.grimeColorUniform.value.setRGB(0.68, 0.72, 0.64);
+        this.grimeStrengthUniform.value = 0.72;
+        break;
+      case 'volcanic':
+        this.grimeColorUniform.value.setRGB(0.08, 0.075, 0.075);
+        this.grimeStrengthUniform.value = 1.40;
+        break;
+      case 'taiga':
+        this.grimeColorUniform.value.setRGB(0.14, 0.13, 0.11);
+        this.grimeStrengthUniform.value = 0.95;
+        break;
+      default:
+        // rainforest / wetland wet dark mud
+        this.grimeColorUniform.value.setRGB(0.11, 0.085, 0.06);
+        this.grimeStrengthUniform.value = 1.0;
+        break;
     }
   }
 
@@ -650,12 +726,11 @@ float carNoise(vec2 p) {
     });
     const stripeMat = new THREE.MeshStandardMaterial({ color: 0xebe6dc, roughness: 0.35, metalness: 0.1 });
     const trimMat = new THREE.MeshStandardMaterial({ color: 0x1e242b, roughness: 0.55, metalness: 0.6 });
-    const glassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x1b3440,
-      roughness: 0.08,
-      metalness: 0.1,
-      transmission: 0.15,
-      reflectivity: 0.9,
+    const glassMat = new THREE.MeshStandardMaterial({
+      color: 0x0b1620,
+      roughness: 0.06,
+      metalness: 0.45,
+      envMapIntensity: 1.8,
     });
     const headMat = new THREE.MeshStandardMaterial({
       color: 0xfff3d1,
@@ -825,6 +900,14 @@ float carNoise(vec2 p) {
     this.prevLinVel.set(0, 0, 0);
     this.wheelSpinAngle = 0;
     this.wheelCompression = this.currentWheels.map(() => 0);
+    this.chassisPitch = 0;
+    this.chassisPitchVel = 0;
+    this.chassisHeave = 0;
+    this.chassisHeaveVel = 0;
+    this.prevVisSpeed = 0;
+    this.prevVisGrounded = this.currentWheels.length;
+    this.bodyGroup.rotation.z = 0;
+    this.bodyGroup.position.y = 0;
     this.entryMode = false;
     this.setEntryFX(0, 0, false, 1.0);
 
@@ -996,6 +1079,14 @@ float carNoise(vec2 p) {
     this.tmpComp.fill(0);
     const comp = this.tmpComp;
 
+    if (!this.scratchRay) {
+      this.scratchRay = new this.physics.rapier.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 });
+    }
+    const ray = this.scratchRay;
+    ray.dir.x = downDir.x;
+    ray.dir.y = downDir.y;
+    ray.dir.z = downDir.z;
+
     this.tmpBasePos.set(pos.x, pos.y, pos.z);
     for (let i = 0; i < this.currentWheels.length; i++) {
       const w = this.currentWheels[i];
@@ -1005,11 +1096,10 @@ float carNoise(vec2 p) {
         .applyQuaternion(this.tmpQuat)
         .add(this.tmpBasePos);
 
-      const ray = new this.physics.rapier.Ray(
-        { x: worldAnchor.x, y: worldAnchor.y, z: worldAnchor.z },
-        { x: downDir.x, y: downDir.y, z: downDir.z },
-      );
-      const hit = this.physics.world.castRayAndGetNormal(
+      ray.origin.x = worldAnchor.x;
+      ray.origin.y = worldAnchor.y;
+      ray.origin.z = worldAnchor.z;
+      const hit = this.physics.world.castRay(
         ray,
         rayLen,
         true,
@@ -1168,6 +1258,29 @@ float carNoise(vec2 p) {
     this.wheelSpinAngle -= (fwdSpeed / VEHICLE_CONSTANTS.wheelRadius) * dt;
     this.fxTime += dt;
 
+    // Secondary chassis weight transfer: accel squat, braking nose-dive & damped landing heave!
+    if (!this.entryMode && dt > 1e-4) {
+      const accel = THREE.MathUtils.clamp((fwdSpeed - this.prevVisSpeed) / dt, -28, 28);
+      this.prevVisSpeed = fwdSpeed;
+      const targetPitch = this.driving
+        ? THREE.MathUtils.clamp(accel * 0.0024 + (this.isBoostActive() ? 0.022 : 0), -0.048, 0.044)
+        : 0;
+      if (this.groundedWheels > 0 && this.prevVisGrounded === 0 && v.y < -2.5) {
+        this.chassisHeaveVel -= Math.min(0.95, Math.abs(v.y) * 0.055);
+        this.chassisPitchVel -= 0.14;
+      }
+      this.prevVisGrounded = this.groundedWheels;
+      this.chassisPitchVel += ((targetPitch - this.chassisPitch) * 38 - this.chassisPitchVel * 7.8) * dt;
+      this.chassisPitch = THREE.MathUtils.clamp(this.chassisPitch + this.chassisPitchVel * dt, -0.06, 0.06);
+      this.chassisHeaveVel += (-this.chassisHeave * 56 - this.chassisHeaveVel * 9.2) * dt;
+      this.chassisHeave = THREE.MathUtils.clamp(this.chassisHeave + this.chassisHeaveVel * dt, -0.10, 0.08);
+      this.bodyGroup.rotation.z = this.chassisPitch;
+      this.bodyGroup.position.y = this.chassisHeave;
+    } else {
+      this.bodyGroup.rotation.z = 0;
+      this.bodyGroup.position.y = 0;
+    }
+
     // Stepped 14 fps layered exhaust flame jet during acceleration / boost ("on twos")
     if (this.exhaustFlame) {
       const showFlame = this.driving && !this.wrecked && (this.isBoostActive() || Math.abs(fwdSpeed) > 3.5);
@@ -1214,15 +1327,20 @@ float carNoise(vec2 p) {
   /** Tier expensive clearcoat specular lobes off on mobile or low/medium presets (T2). */
   applyQualityTier(quality: 'low' | 'medium' | 'high' | 'ultra', isMobile = false): void {
     const enableClearcoat = !isMobile && (quality === 'high' || quality === 'ultra');
+    if (this.lastClearcoatEnabled === enableClearcoat) return;
+    this.lastClearcoatEnabled = enableClearcoat;
     this.bodyGroup.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
       const mat = obj.material;
       if (mat instanceof THREE.MeshPhysicalMaterial) {
         if (mat.name.includes('CarPaint_Primary') || mat.name.includes('CarGlass')) {
           mat.clearcoat = enableClearcoat ? 1.0 : 0.0;
+          mat.clearcoatNormalMap = enableClearcoat ? this.rainDropNorm : null;
           mat.envMapIntensity = enableClearcoat ? 2.0 : 1.1;
+          mat.needsUpdate = true;
         } else if (mat.name.includes('CarBrake_Caliper')) {
           mat.clearcoat = enableClearcoat ? 0.9 : 0.0;
+          mat.needsUpdate = true;
         }
       }
     });
@@ -1339,6 +1457,11 @@ float carNoise(vec2 p) {
       if (part.body) this.physics.world.removeRigidBody(part.body);
       this.scene.remove(part.mesh);
     }
+    this.disposeModelResources();
+    this.rainDropNorm?.dispose();
+    this.rainDropNorm = null;
+    this.carAoTex?.dispose();
+    this.carAoTex = null;
     this.physics.unregisterColliderMeta(this.collider);
     this.physics.world.removeRigidBody(this.body);
     this.scene.remove(this.root);

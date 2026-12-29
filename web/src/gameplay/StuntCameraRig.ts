@@ -78,24 +78,36 @@ export class StuntCameraRig {
 
   private getDrawFraming(): { posX: number; posY: number; posZ: number; lookX: number; lookY: number; lookZ: number; fov: number } {
     if (!this.level) {
-      return { posX: 4, posY: 8, posZ: 34, lookX: 4, lookY: 2, lookZ: 0, fov: 36 };
+      return { posX: 4, posY: 7.5, posZ: 44, lookX: 4, lookY: 3.4, lookZ: 0, fov: 36 };
     }
     const midX = (this.level.spawn.x + this.level.finishX) * 0.5;
-    const isPhotoreal = this.level.biome.startsWith('canyon');
-    const isL01 = this.level.id === 'l01_first_jump';
-    const aspectScale = Math.max(1.0, 1.72 / Math.max(0.55, this.camera.aspect));
+    const span = this.level.finishX - this.level.spawn.x;
+    let minDeckY = Math.min(this.level.spawn.y - 1.5, this.level.finishY);
+    let maxDeckY = Math.max(this.level.spawn.y + 1.2, this.level.finishY + 5.5);
+    for (const d of this.level.decks) {
+      if (d.id === 'spike_pit') continue;
+      minDeckY = Math.min(minDeckY, d.y1, d.y2);
+      maxDeckY = Math.max(maxDeckY, d.y1 + 2.0, d.y2 + 2.0);
+    }
+    const deckMidY = (minDeckY + maxDeckY) * 0.5;
+    const vertSpan = Math.max(7.5, maxDeckY - minDeckY);
+    const isPortrait = this.camera.aspect < 0.9;
+    // Widen portrait FOV gently (36 -> 46 deg) so draw distance stays grounded (~62-84m instead of 112-161m)
+    // and perspective matches the painted horizon focal length cleanly across desktop, ultrawide & mobile!
+    const fov = isPortrait ? 46 : 36;
+    const baseDist = Math.min(60, Math.max(44, Math.max((span + 12) * 0.84, vertSpan * 3.8)));
+    const aspectScale = isPortrait
+      ? (1.72 / Math.max(0.42, this.camera.aspect)) * (Math.tan(THREE.MathUtils.degToRad(36 * 0.5)) / Math.tan(THREE.MathUtils.degToRad(fov * 0.5)))
+      : Math.max(1.0, 1.72 / Math.max(0.55, this.camera.aspect));
+    const drawZ = Math.min(115, baseDist * aspectScale);
     return {
-      posX: midX - (isPhotoreal ? 0.5 : 0),
-      posY: isPhotoreal ? -0.4 : this.level.spawn.y + 6.5,
-      posZ: isL01
-        ? 33.5 * aspectScale
-        : isPhotoreal
-          ? Math.min(48, Math.max(33.5, (this.level.finishX - this.level.spawn.x + 12) * 0.68)) * aspectScale
-          : Math.min(68, Math.max(32, (this.level.finishX - this.level.spawn.x + 16) * 0.88)) * aspectScale,
-      lookX: midX - (isPhotoreal ? 0.5 : 0),
-      lookY: isPhotoreal ? 4.4 : this.level.spawn.y + 1.2,
-      lookZ: isPhotoreal ? -18 : 0,
-      fov: isPhotoreal ? 50 : 36,
+      posX: midX,
+      posY: deckMidY + (isPortrait ? 4.2 : 3.4),
+      posZ: drawZ,
+      lookX: midX,
+      lookY: deckMidY - (isPortrait ? 0.2 : 0.55),
+      lookZ: 0,
+      fov,
     };
   }
 
@@ -148,8 +160,8 @@ export class StuntCameraRig {
     this.desiredRoll = -0.028;
     this.camera.position.set(startCarX + 5.6, startCarY + 0.96, 8.5);
     this.currentLook.set(startCarX + 0.85, startCarY + 0.28, -0.3);
-    this.camera.fov = 33;
-    this.desiredFov = 33;
+    this.camera.fov = 36;
+    this.desiredFov = 36;
     this.camera.lookAt(this.currentLook);
     this.camera.rotation.z += this.currentRoll;
     this.camera.updateProjectionMatrix();
@@ -159,7 +171,7 @@ export class StuntCameraRig {
     return this.cinemaLetterbox;
   }
 
-  setLevel(level: LevelDefinition, playIntro = true): void {
+  setLevel(level: LevelDefinition, _playIntro = true): void {
     this.level = level;
     this.time = 0;
     this.runElapsed = 0;
@@ -171,32 +183,13 @@ export class StuntCameraRig {
     this.desiredRoll = 0;
     this.entryCinemaActive = false;
     this.zoomSnapshotTaken = false;
+    this.introActive = false;
+    this.cinemaLetterbox = 0;
 
-    const midX = (level.spawn.x + level.finishX) * 0.5;
-    const isPhotoreal = level.biome.startsWith('canyon');
-    const isL01 = level.id === 'l01_first_jump';
-    const aspectScale = Math.max(1.0, 1.72 / Math.max(0.55, this.camera.aspect));
-    const drawZ = isL01
-      ? 33.5 * aspectScale
-      : isPhotoreal
-        ? Math.min(48, Math.max(33.5, (level.finishX - level.spawn.x + 12) * 0.68)) * aspectScale
-        : Math.min(54, Math.max(30, (level.finishX - level.spawn.x + 14) * 0.92));
-
-    if (playIntro && isPhotoreal) {
-      // Sweeping low over-lake establishing drone arrival framed cleanly inside the gorge from Frame 0!
-      this.introActive = true;
-      this.introTimer = 0;
-      this.cinemaLetterbox = 1.0;
-      this.camera.position.set(midX - 8.5, -2.0, drawZ + 4.5);
-      this.currentLook.set(midX + 1.5, 4.2, -20);
-      this.camera.fov = 52;
-    } else {
-      this.introActive = false;
-      this.cinemaLetterbox = 0;
-      this.camera.position.set(midX - (isPhotoreal ? 0.5 : 0), isPhotoreal ? -0.4 : level.spawn.y + 7.5, drawZ);
-      this.currentLook.set(midX - (isPhotoreal ? 0.5 : 0), isPhotoreal ? 4.4 : level.spawn.y + 1.5, isPhotoreal ? -18 : 0);
-      this.camera.fov = isPhotoreal ? 50 : 38;
-    }
+    const f = this.getDrawFraming();
+    this.camera.position.set(f.posX, f.posY, f.posZ);
+    this.currentLook.set(f.lookX, f.lookY, f.lookZ);
+    this.camera.fov = f.fov;
     this.camera.lookAt(this.currentLook);
     this.camera.updateProjectionMatrix();
   }
@@ -211,7 +204,7 @@ export class StuntCameraRig {
         const cy = this.level.spawn.y - 1.24;
         this.camera.position.set(cx - 4.4, cy + 2.0, 13.8);
         this.currentLook.set(cx - 3.6, cy + 1.15, -14.0);
-        this.camera.fov = 46;
+        this.camera.fov = 40;
         this.camera.lookAt(this.currentLook);
         this.camera.updateProjectionMatrix();
         this.cinemaLetterbox = 0.42;
@@ -270,10 +263,7 @@ export class StuntCameraRig {
     if (!this.level) return;
 
     const { carPos, carVel, speedMps, grounded, boostActive, isDrawing, cleared } = ctx;
-    const isPhotoreal = this.level.biome.startsWith('canyon');
-    const isL01 = this.level.id === 'l01_first_jump';
     const midX = (this.level.spawn.x + this.level.finishX) * 0.5;
-    const aspectScale = Math.max(1.0, 1.72 / Math.max(0.55, this.camera.aspect));
     let targetLetterbox = 0;
 
     // Track landing compression punch when wheels touch down after airtime!
@@ -303,20 +293,17 @@ export class StuntCameraRig {
       const swayY = Math.cos(this.time * 0.19) * 0.28;
       this.desiredPos.set(carPos.x - 4.4 + sway, carPos.y + 2.0 + swayY, 13.8);
       this.desiredLook.set(carPos.x - 3.6, carPos.y + 1.15, -14.0);
-      this.desiredFov = 46;
+      this.desiredFov = 40;
       this.desiredRoll = Math.sin(this.time * 0.16) * 0.005;
       targetLetterbox = 0.42;
     } else if (this.phase === 'draw') {
-      const basePosX = midX - (isPhotoreal ? 0.5 : 0);
-      const basePosY = isPhotoreal ? -0.4 : this.level.spawn.y + 6.5;
-      const basePosZ = isL01
-        ? 33.5 * aspectScale
-        : isPhotoreal
-          ? Math.min(48, Math.max(33.5, (this.level.finishX - this.level.spawn.x + 12) * 0.68)) * aspectScale
-          : Math.min(68, Math.max(32, (this.level.finishX - this.level.spawn.x + 16) * 0.88)) * aspectScale;
-      const baseLookX = midX - (isPhotoreal ? 0.5 : 0);
-      const baseLookY = isPhotoreal ? 4.4 : this.level.spawn.y + 1.2;
-      const baseLookZ = isPhotoreal ? -18 : 0;
+      const df = this.getDrawFraming();
+      const basePosX = df.posX;
+      const basePosY = df.posY;
+      const basePosZ = df.posZ;
+      const baseLookX = df.lookX;
+      const baseLookY = df.lookY;
+      const baseLookZ = df.lookZ;
 
       if (this.entryCinemaActive && (!ctx.entryStage || ctx.entryStage === 'done')) {
         this.entryCinemaActive = false;
@@ -340,7 +327,7 @@ export class StuntCameraRig {
             eCarY + THREE.MathUtils.lerp(0.28, 0.36, ease),
             -0.35,
           );
-          this.desiredFov = THREE.MathUtils.lerp(33, 36.5, ease);
+          this.desiredFov = THREE.MathUtils.lerp(36, 38.5, ease);
           this.desiredRoll = THREE.MathUtils.lerp(-0.028, -0.010, ease);
           targetLetterbox = 1.0;
           this.zoomSnapshotTaken = false;
@@ -353,7 +340,7 @@ export class StuntCameraRig {
             THREE.MathUtils.lerp(9.3, 8.6, ease),
           );
           this.desiredLook.set(eCarX + THREE.MathUtils.lerp(1.35, 1.75, ease), eCarY + 0.38, -0.6);
-          this.desiredFov = THREE.MathUtils.lerp(36.5, 34.8, ease);
+          this.desiredFov = THREE.MathUtils.lerp(38.5, 36.5, ease);
           this.desiredRoll = THREE.MathUtils.lerp(-0.010, -0.004, ease);
           targetLetterbox = 1.0;
           this.zoomSnapshotTaken = false;
@@ -368,11 +355,11 @@ export class StuntCameraRig {
           }
           // Smooth quintic ease-in-out curve for silk-smooth start & magnetic lock-in stop
           const t = p < 0.5 ? 16 * p * p * p * p * p : 1 - Math.pow(-2 * p + 2, 5) / 2;
-          const endFov = isPhotoreal ? 50 : 36;
+          const endFov = df.fov;
           this.desiredPos.lerpVectors(this.zoomStartPos, this.tmpEndPos.set(basePosX, basePosY, basePosZ), t);
           this.desiredPos.y += Math.sin(t * Math.PI) * 1.8; // Graceful rising crane arc
           this.desiredLook.lerpVectors(this.zoomStartLook, this.tmpEndLook.set(baseLookX, baseLookY, baseLookZ), t);
-          this.desiredFov = THREE.MathUtils.lerp(this.zoomStartFov, endFov, t) + Math.sin(t * Math.PI) * 3.4;
+          this.desiredFov = THREE.MathUtils.lerp(this.zoomStartFov, endFov, t) + Math.sin(t * Math.PI) * 2.2;
           this.desiredRoll = THREE.MathUtils.lerp(this.zoomStartRoll, 0, t);
           targetLetterbox = p < 0.25 ? 1.0 : Math.max(0, 1.0 - (p - 0.25) / 0.58);
           if (p >= 1) {
@@ -396,7 +383,7 @@ export class StuntCameraRig {
           THREE.MathUtils.lerp(4.2, baseLookY, t),
           THREE.MathUtils.lerp(-20, baseLookZ, t),
         );
-        this.desiredFov = THREE.MathUtils.lerp(52, isPhotoreal ? 50 : 36, t);
+        this.desiredFov = THREE.MathUtils.lerp(44, df.fov, t);
         this.desiredRoll = (1 - t) * -0.015;
         targetLetterbox = rawT < 0.78 ? 1.0 : 0.0;
         if (rawT >= 1) this.introActive = false;
@@ -409,7 +396,7 @@ export class StuntCameraRig {
           basePosZ + Math.sin(this.time * 0.22) * 0.5 * breathe,
         );
         this.desiredLook.set(baseLookX, baseLookY, baseLookZ);
-        this.desiredFov = isPhotoreal ? 50 : 36;
+        this.desiredFov = df.fov;
         this.desiredRoll = Math.sin(this.time * 0.26) * 0.004 * breathe;
         targetLetterbox = 0;
       }
@@ -419,64 +406,60 @@ export class StuntCameraRig {
       const slopeTilt = THREE.MathUtils.clamp(carVel.y / 28, -1, 1);
 
       if (this.mode === 'chase') {
-        // Tight heroic Forza Horizon 3/4 rear close-up showing paint, wheels & suspension!
-        this.desiredPos.set(carPos.x - 6.8 - speedN * 1.1, carPos.y + 2.0 + slopeTilt * 0.45, 7.6);
+        // Tight heroic Forza Horizon 3/4 rear close-up with boost FOV punch & safe cliff clearance!
+        this.desiredPos.set(carPos.x - 6.8 - speedN * 1.1, Math.max(this.level.groundY + 3.0, carPos.y + 2.0 + slopeTilt * 0.42), 7.8);
         this.desiredLook.set(carPos.x + lookAhead * 0.52, carPos.y + 0.72, -1.5);
-        this.desiredFov = boostActive ? 58 : THREE.MathUtils.lerp(48, 55, speedN);
-        this.desiredRoll = -slopeTilt * 0.032;
+        this.desiredFov = boostActive ? 50 : THREE.MathUtils.lerp(42, 46, speedN);
+        this.desiredRoll = -slopeTilt * 0.028;
       } else if (this.mode === 'side') {
         // Crisp close 2.5D side tracking camera
-        this.desiredPos.set(carPos.x + lookAhead * 0.25, carPos.y + 2.1, 15.5);
+        this.desiredPos.set(carPos.x + lookAhead * 0.25, Math.max(this.level.groundY + 3.2, carPos.y + 2.1), 15.8);
         this.desiredLook.set(carPos.x + lookAhead * 0.35, carPos.y + 0.7, 0);
-        this.desiredFov = boostActive ? 52 : 44;
+        this.desiredFov = boostActive ? 45 : 40;
         this.desiredRoll = 0;
       } else {
-        // CINEMA DIRECTOR MODE — tight hero car close-ups matching the user's FOV sightline!
+        // CINEMA DIRECTOR MODE — tight hero car close-ups with cohesive focal length!
         if (this.runElapsed < 0.7) {
-          // Stage 1: Tight heroic low 3/4 launch close-up right behind the car bumper!
-          this.desiredPos.set(carPos.x - 4.2, carPos.y + 1.35, 9.6);
+          this.desiredPos.set(carPos.x - 4.2, Math.max(this.level.groundY + 2.5, carPos.y + 1.35), 9.6);
           this.desiredLook.set(carPos.x + 3.2, carPos.y + 0.75, -2.5);
-          this.desiredFov = THREE.MathUtils.lerp(45, 52, this.runElapsed / 0.7);
-          this.desiredRoll = -0.022;
+          this.desiredFov = THREE.MathUtils.lerp(40, 44, this.runElapsed / 0.7);
+          this.desiredRoll = -0.020;
           targetLetterbox = 0.78;
         } else if (grounded === 0 && this.airTime > 0.16 && carPos.y > 1.8) {
-          // Stage 3: Close dynamic mid-air apex hero tracking (car fills frame over the granite arch!)
-          this.desiredPos.set(carPos.x - 2.4, Math.max(1.2, carPos.y + 0.6), 13.8);
+          this.desiredPos.set(carPos.x - 2.4, Math.max(this.level.groundY + 3.2, carPos.y + 0.65), 14.0);
           this.desiredLook.set(carPos.x + 2.6, carPos.y + 0.8, -6);
-          this.desiredFov = 54;
-          this.desiredRoll = slopeTilt * 0.032;
+          this.desiredFov = boostActive ? 50 : 46;
+          this.desiredRoll = slopeTilt * 0.028;
           targetLetterbox = 0.92;
         } else {
-          // Stage 2/4: Dramatic CLOSE-UP 3/4 hero tracking right over the Warren truss bridge!
           this.desiredPos.set(
             carPos.x + lookAhead * 0.12 - 2.8,
-            carPos.y + 1.55,
+            Math.max(this.level.groundY + 2.6, carPos.y + 1.55),
             THREE.MathUtils.lerp(9.8, 12.2, speedN),
           );
           this.desiredLook.set(carPos.x + lookAhead * 0.34, carPos.y + 0.72, -2.5);
-          this.desiredFov = boostActive ? 57 : THREE.MathUtils.lerp(46, 53, speedN);
-          this.desiredRoll = -slopeTilt * 0.026;
-          targetLetterbox = boostActive ? 0.65 : 0.35;
+          this.desiredFov = boostActive ? 50 : THREE.MathUtils.lerp(42, 46, speedN);
+          this.desiredRoll = -slopeTilt * 0.022;
+          targetLetterbox = boostActive ? 0.65 : 0.32;
         }
       }
     } else if (this.phase === 'result') {
-      // Stage 5: Victory / Wreck sweeping crane orbit around the hero car!
+      // Stage 5: Victory / Wreck sweeping crane orbit framed cleanly LEFT of right-docked Result card!
       targetLetterbox = 1.0;
       const focusX = Math.min(carPos.x, this.level.finishX + 4);
       if (cleared) {
-        // Pull back & shift look slightly right so BOTH the car AND full checkered gantry sit cleanly left of the right-docked Result card!
-        const orbit = Math.sin(this.time * 0.34) * 0.36;
+        const orbit = Math.sin(this.time * 0.32) * 0.32;
         const gantryFocus = (focusX + this.level.finishX) * 0.5;
-        this.desiredPos.set(gantryFocus - 0.8 + Math.sin(orbit) * 7.5, Math.max(1.8, carPos.y + 2.5), 16.5 + Math.cos(orbit) * 2.0);
-        this.desiredLook.set(gantryFocus + 5.8, Math.max(1.4, carPos.y + 1.4), -3);
-        this.desiredFov = 42;
-        this.desiredRoll = Math.sin(this.time * 0.3) * 0.008;
+        this.desiredPos.set(gantryFocus - 0.8 + Math.sin(orbit) * 7.2, Math.max(this.level.finishY + 2.2, carPos.y + 2.5), 16.8 + Math.cos(orbit) * 1.8);
+        this.desiredLook.set(gantryFocus + 5.8, Math.max(this.level.finishY + 1.4, carPos.y + 1.4), -3);
+        this.desiredFov = 40;
+        this.desiredRoll = Math.sin(this.time * 0.28) * 0.006;
       } else {
-        const spiral = this.time * 0.42;
-        this.desiredPos.set(carPos.x + Math.sin(spiral) * 9.5, Math.max(-0.5, carPos.y + 3.6), 13.8 + Math.cos(spiral) * 2.4);
-        this.desiredLook.set(carPos.x + 5.0, carPos.y + 0.6, 0);
-        this.desiredFov = 42;
-        this.desiredRoll = 0.02;
+        const spiral = this.time * 0.38;
+        this.desiredPos.set(carPos.x + Math.sin(spiral) * 9.0, Math.max(this.level.groundY + 2.8, carPos.y + 3.6), 14.0 + Math.cos(spiral) * 2.2);
+        this.desiredLook.set(carPos.x + 4.8, Math.max(this.level.groundY + 1.2, carPos.y + 0.6), 0);
+        this.desiredFov = 40;
+        this.desiredRoll = 0.015;
       }
     } else {
       return;

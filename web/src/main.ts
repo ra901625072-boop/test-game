@@ -6,6 +6,8 @@ import { AudioEngine } from './core/AudioEngine.ts';
 import { getCarSkin } from './core/CarSkins.ts';
 import { PhysicsWorld } from './physics/PhysicsWorld.ts';
 import { AssetLoader } from './world/AssetLoader.ts';
+import { disposeCachedBackdropTextures } from './world/CycloramaBackdropWorld.ts';
+import { disposeCachedDeckSurfaceMaps } from './world/DeckSurfaceMaps.ts';
 import { GarageScene } from './world/GarageScene.ts';
 import { GameLoop } from './gameplay/GameLoop.ts';
 import { UIManager } from './ui/UIManager.ts';
@@ -28,7 +30,30 @@ async function bootstrap(): Promise<void> {
   (window as unknown as Record<string, unknown>).__pipelineDebug = {
     getStats: () => engine.getRenderStats(),
     getQualityInfo: () => ({ ...engine.getQualityInfo(), mobileTextures: loader.isUsingMobileTextures() }),
-    setParityNeutral: (enabled: boolean) => engine.setParityNeutral(enabled),
+    setParityNeutral: (enabled: boolean) => {
+      engine.setParityNeutral(enabled);
+      gameLoop.setParityNeutral(enabled);
+    },
+    loadLevel: (id: string) => {
+      const target = ALL_LEVELS.find((l) => l.id === id) ?? ALL_LEVELS[0];
+      gameLoop.loadLevel(target);
+      return target.id;
+    },
+    setCameraMode: (mode: 'cinema' | 'chase' | 'side') => {
+      gameLoop.cameraRig.setMode(mode);
+      return mode;
+    },
+    setPhase: (phase: 'title' | 'draw' | 'run' | 'paused' | 'result') => {
+      gameLoop.setPhase(phase);
+      return phase;
+    },
+    setCameraDebug: (pos: [number, number, number], look: [number, number, number], fov = 45) => {
+      engine.camera.position.set(pos[0], pos[1], pos[2]);
+      engine.camera.fov = fov;
+      engine.camera.lookAt(look[0], look[1], look[2]);
+      engine.camera.updateProjectionMatrix();
+      engine.render();
+    },
     setQualityMode: (mode: typeof save.data.qualityMode) => {
       save.data.qualityMode = mode;
       const q = engine.setQualityMode(mode);
@@ -51,6 +76,12 @@ async function bootstrap(): Promise<void> {
       ui.refreshQualityUI();
     },
     skipEntry: () => gameLoop.skipEntry(),
+    preloadBiomeEnv: (b: typeof heroLevel.biome) => engine.preloadBiomeEnvironment(b),
+    openGarage: (open: boolean) => {
+      garage.setActive(open);
+      const ov = document.getElementById('ov-garage');
+      if (ov) ov.classList.toggle('hidden', !open);
+    },
     getEntryState: () => ({
       phase: gameLoop.getPhase(),
       entryActive: gameLoop.isEntryActive(),
@@ -62,23 +93,26 @@ async function bootstrap(): Promise<void> {
   };
 
   const loader = new AssetLoader();
+  loader.attachRenderer(engine.renderer);
   loader.setUseMobileTextures(engine.isLeanProfile());
   loader.setAnisotropy(engine.getRecommendedAnisotropy());
   const physics = new PhysicsWorld();
   await physics.init();
+  physics.setSolverProfile(engine.isLeanProfile());
 
   const gameLoop = new GameLoop(engine, physics, bus, loader);
   await gameLoop.initAssets();
   gameLoop.vehicle.applySkin(getCarSkin(save.data.equippedSkin));
   gameLoop.vehicle.applyQualityTier(engine.getQuality(), engine.isMobile);
 
-  const garage = new GarageScene(canvas, engine.getEnvironmentTexture());
+  const garage = new GarageScene(canvas, engine.getEnvironmentTexture(), engine.isMobile);
   await garage.init(loader, getCarSkin(save.data.equippedSkin));
 
   const ui = new UIManager(hudRoot, bus, gameLoop, engine, garage, save, audio);
 
   engine.onQualityChange = (q, mode, autoChanged) => {
     save.data.quality = q;
+    physics.setSolverProfile(engine.isLeanProfile());
     loader.setAnisotropy(engine.getRecommendedAnisotropy());
     gameLoop.vehicle.applyQualityTier(q, engine.isMobile);
     gameLoop.markShadowDirty();
@@ -95,8 +129,14 @@ async function bootstrap(): Promise<void> {
   bus.on('coinCollect', () => audio.playCoin());
   bus.on('starCollect', () => audio.playStar());
 
-  // Boot onto the polished Title / Home page over the live photorealistic Environment 01: Tropical Rainforest scene!
-  const heroLevel = ALL_LEVELS.find((l) => l.id === 'rf_01') ?? ALL_LEVELS[0];
+  // Boot onto Level 1 Rainforest cyclorama (override with ?level=ds_01, al_01, sv_01, tg_01, wl_01, mg_01!)
+  const requestedLevel = new URLSearchParams(window.location.search).get('level');
+  const heroLevel =
+    (requestedLevel ? ALL_LEVELS.find((l) => l.id === requestedLevel) : undefined) ??
+    ALL_LEVELS.find((l) => l.id === 'rf_01') ??
+    ALL_LEVELS[0];
+  // Await real equirectangular HDRI probe for initial biome so Frame 0 already renders with true IBL!
+  await engine.preloadBiomeEnvironment(heroLevel.biome).catch(() => {});
   gameLoop.loadLevel(heroLevel);
   gameLoop.setPhase('title');
 
@@ -180,7 +220,11 @@ async function bootstrap(): Promise<void> {
     if (garage.isActive()) {
       garage.update(dt);
       audio.updateEngine(false, 0, false);
-      if (!engine.isContextLost()) garage.render(engine.renderer);
+      audio.updateWind(false, 0, 0, 0);
+      if (!engine.isContextLost()) {
+        engine.renderer.info.reset();
+        garage.render(engine.renderer);
+      }
     } else {
       gameLoop.update(dt);
       audio.updateEngine(
@@ -188,6 +232,8 @@ async function bootstrap(): Promise<void> {
         gameLoop.vehicle.getSpeedMps(),
         gameLoop.vehicle.isBoostActive(),
       );
+      const wind = gameLoop.getWindState();
+      audio.updateWind(true, wind.currentWind, wind.gustEnvelope, wind.stormFactor);
       engine.render();
     }
   };
@@ -199,6 +245,8 @@ async function bootstrap(): Promise<void> {
     window.removeEventListener('resize', onResize);
     garage.dispose();
     gameLoop.dispose();
+    disposeCachedBackdropTextures();
+    disposeCachedDeckSurfaceMaps();
     loader.dispose();
     physics.dispose();
     audio.dispose();

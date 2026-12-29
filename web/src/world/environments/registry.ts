@@ -18,6 +18,7 @@ export interface EnvironmentSpec {
   shortName: string;
   biome: BiomeId;
   status: EnvironmentStatus;
+  platesReady?: boolean;
   accentHex: string;
   previewImage: string;
   tagline: string;
@@ -39,7 +40,7 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     biome: 'rainforest',
     status: 'active',
     accentHex: '#34d399',
-    previewImage: './assets/ui/environments/01_tropical_rainforest.jpg',
+    previewImage: './assets/ui/environments/01_tropical_rainforest.webp',
     tagline: 'Twin Waterfalls & Monsoon Sunbreaks',
     description:
       'Slick moss-draped steel piers span a deep equatorial canyon fed by cascading twin waterfalls. Golden sunbeams pierce storm clouds through falling rain onto wet concrete and planked timber decks.',
@@ -69,7 +70,7 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     biome: 'hot_desert',
     status: 'active',
     accentHex: '#f59e0b',
-    previewImage: './assets/ui/environments/02_hot_desert.jpg',
+    previewImage: './assets/ui/environments/02_hot_desert.webp',
     tagline: 'Sun-Baked Dunes & Dry Arroyo Cliffs',
     description:
       'Scorching golden sand dunes and layered terracotta mesas frame dusty steel viaducts drifting with dry alkali silt under harsh midday sunlight and billowing sand plumes.',
@@ -96,10 +97,10 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     pack: 3,
     name: 'Alpine Mountain',
     shortName: 'Alpine',
-    biome: 'frozen',
-    status: 'queued',
+    biome: 'alpine',
+    status: 'active',
     accentHex: '#7dd3fc',
-    previewImage: './assets/ui/environments/03_alpine_mountain.jpg',
+    previewImage: './assets/ui/environments/03_alpine_mountain.webp',
     tagline: 'Jagged Granite Peaks & Glacial Crevasses',
     description:
       'High-altitude snow-laden rock decks dangle above translucent cobalt glacier walls. Hanging icicles, low-friction packed ice approaches, and sparkling drifting snow reward precision momentum.',
@@ -126,10 +127,10 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     pack: 4,
     name: 'Savanna Grassland',
     shortName: 'Savanna',
-    biome: 'canyon_sunset',
-    status: 'queued',
+    biome: 'savanna',
+    status: 'active',
     accentHex: '#d97706',
-    previewImage: './assets/ui/environments/04_savanna_grassland.jpg',
+    previewImage: './assets/ui/environments/04_savanna_grassland.webp',
     tagline: 'Golden Plains & Umbrella Acacias',
     description:
       'Endless wind-swept amber wheatgrass stretches toward a warm late-afternoon horizon dotted with flat-topped acacia trees and distant herds across dusty creekbed crossings.',
@@ -156,10 +157,10 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     pack: 5,
     name: 'Taiga Boreal Forest',
     shortName: 'Taiga',
-    biome: 'frozen',
-    status: 'queued',
+    biome: 'taiga',
+    status: 'active',
     accentHex: '#64748b',
-    previewImage: './assets/ui/environments/05_taiga_boreal_forest.jpg',
+    previewImage: './assets/ui/environments/05_taiga_boreal_forest.webp',
     tagline: 'Misty Spruce Ridges & Cold Rapids',
     description:
       'Dense dark evergreen spruce and Scots pine walls tower over a rushing slate-blue river laced with frost. Silver-blue northern overcast light makes the orange car and crimson beacons pop sharply.',
@@ -186,10 +187,10 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     pack: 6,
     name: 'Freshwater Wetland',
     shortName: 'Wetland',
-    biome: 'rainforest',
-    status: 'queued',
+    biome: 'wetland',
+    status: 'active',
     accentHex: '#84cc16',
-    previewImage: './assets/ui/environments/06_freshwater_wetland.jpg',
+    previewImage: './assets/ui/environments/06_freshwater_wetland.webp',
     tagline: 'Cypress Swamps & Mirror Peatlands',
     description:
       'Waterlogged timber levees wade through glassy tea-stained delta pools packed with cattails, lily pads, duckweed, and gnarled bald cypress trees draped in silvery Spanish moss.',
@@ -216,10 +217,10 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     pack: 7,
     name: 'Mangrove Forest',
     shortName: 'Mangrove',
-    biome: 'rainforest',
-    status: 'queued',
+    biome: 'mangrove',
+    status: 'active',
     accentHex: '#14b8a6',
-    previewImage: './assets/ui/environments/07_mangrove_forest.jpg',
+    previewImage: './assets/ui/environments/07_mangrove_forest.webp',
     tagline: 'Coastal Tidal Stilt-Root Lagoon',
     description:
       'Crystal-clear emerald-teal shallows weave through dramatic knotted webs of arched mangrove prop roots. Barnacle-crusted tidal piers launch over sunlit golden sandbars toward the open sea.',
@@ -246,10 +247,11 @@ export const ENVIRONMENTS: EnvironmentSpec[] = [
     pack: 8,
     name: 'Volcanic Geothermal',
     shortName: 'Volcanic',
-    biome: 'canyon_dusk',
+    biome: 'volcanic',
     status: 'queued',
+    platesReady: false,
     accentHex: '#ef4444',
-    previewImage: './assets/ui/environments/08_volcanic_geothermal.jpg',
+    previewImage: './assets/ui/environments/08_volcanic_geothermal.webp',
     tagline: 'Molten Lava Rift & Boiling Geyser',
     description:
       'Charred hexagonal basalt cliffs frame a split geothermal abyss where glowing orange lava rivers meet sulfur-rimmed turquoise hot springs and an erupting superheated white steam geyser.',

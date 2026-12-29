@@ -30,9 +30,12 @@ const ICO = {
 const BIOME_ACCENTS: Record<number, string> = {
   1: '#34d399', // Tropical Rainforest
   2: '#f59e0b', // Hot Desert
-  3: '#38bdf8', // Industrial Yard
-  4: '#7dd3fc', // Frozen Run
-  5: '#d97706', // Dusk Booster Canyon
+  3: '#7dd3fc', // Alpine Mountain
+  4: '#d97706', // Savanna Grassland
+  5: '#64748b', // Taiga Boreal Forest
+  6: '#84cc16', // Freshwater Wetland
+  7: '#14b8a6', // Mangrove Forest
+  8: '#ef4444', // Volcanic Geothermal
 };
 
 const renderStarSvgs = (count: number, total = 3): string =>
@@ -54,6 +57,11 @@ export class UIManager {
   private resetConfirmTimer = 0;
   private resetArmed = false;
   private el = new Map<string, HTMLElement>();
+  private lastSpeedKmh = -1;
+  private lastIntegrityPct = -1;
+  private lastStars = -1;
+  private lastCoins = -1;
+  private lastTimerStr = '';
 
   constructor(
     private readonly root: HTMLElement,
@@ -184,8 +192,8 @@ export class UIManager {
           </div>
 
           <div class="hud-panel stats-bar">
-            <span class="metric-chip stat-gold" id="hud-stars">${ICO.star}<span>0/3</span></span>
-            <span class="metric-chip stat-gold" id="hud-coins">${ICO.coin}<span>0</span></span>
+            <span class="metric-chip stat-gold" id="hud-stars">${ICO.star}<span id="hud-stars-val">0/3</span></span>
+            <span class="metric-chip stat-gold" id="hud-coins">${ICO.coin}<span id="hud-coins-val">0</span></span>
             <span id="hud-timer">0.0s</span>
           </div>
         </div>
@@ -254,7 +262,7 @@ export class UIManager {
 
         <div class="env-stage">
           <div class="env-hero-card" id="env-hero-card">
-            <img class="env-hero-img" id="env-hero-img" src="./assets/ui/environments/01_tropical_rainforest.jpg" alt="Selected environment preview" />
+            <img class="env-hero-img" id="env-hero-img" src="./assets/ui/environments/01_tropical_rainforest.webp" alt="Selected environment preview" loading="lazy" />
             <div class="env-hero-scrim"></div>
             <div class="env-hero-top">
               <span class="env-status-chip" id="env-status-chip">LIVE &middot; 10 LEVELS</span>
@@ -649,7 +657,7 @@ export class UIManager {
       this.q('hud-level-tag').textContent = `L${pad} · ${lvl.biome.replace('_', ' ').toUpperCase()}${diffTxt}`;
       this.q('hud-level-title').textContent = lvl.title;
       this.renderToolPills(lvl.allowedTools, this.loop.drawController.getTool());
-      this.audio.setBiomeAmbience(lvl.biome === 'frozen', lvl.biome === 'industrial');
+      this.audio.setBiomeAmbience(lvl.biome === 'alpine', lvl.biome === 'volcanic');
       this.refreshWallet();
     });
 
@@ -692,18 +700,34 @@ export class UIManager {
     });
 
     this.bus.on('telemetryUpdate', (t) => {
-      this.q('hud-speed').textContent = String(t.speedKmh);
-      const arc = this.q('hud-speed-arc');
-      const ratio = Math.min(1, t.speedKmh / 155);
-      arc.setAttribute('stroke-dashoffset', String((1 - ratio) * 119.4));
-      arc.setAttribute('stroke', t.speedKmh > 110 ? '#22d3ee' : '#f09a00');
-      this.q('hud-integrity-text').textContent = `${t.integrityPct}%`;
-      const fill = this.q('hud-integrity-fill');
-      fill.style.width = `${t.integrityPct}%`;
-      fill.style.background = t.integrityPct > 60 ? '#2ecc8f' : t.integrityPct > 30 ? '#f09a00' : '#dc4545';
-      this.q('hud-stars').innerHTML = `${ICO.star}<span>${t.starsCollected}/3</span>`;
-      this.q('hud-coins').innerHTML = `${ICO.coin}<span>${t.coinsCollected}</span>`;
-      this.q('hud-timer').textContent = `${t.timerSec.toFixed(1)}s`;
+      if (t.speedKmh !== this.lastSpeedKmh) {
+        this.lastSpeedKmh = t.speedKmh;
+        this.q('hud-speed').textContent = String(t.speedKmh);
+        const arc = this.q('hud-speed-arc');
+        const ratio = Math.min(1, t.speedKmh / 155);
+        arc.setAttribute('stroke-dashoffset', ((1 - ratio) * 119.4).toFixed(1));
+        arc.setAttribute('stroke', t.speedKmh > 110 ? '#22d3ee' : '#f09a00');
+      }
+      if (t.integrityPct !== this.lastIntegrityPct) {
+        this.lastIntegrityPct = t.integrityPct;
+        this.q('hud-integrity-text').textContent = `${t.integrityPct}%`;
+        const fill = this.q('hud-integrity-fill');
+        fill.style.width = `${t.integrityPct}%`;
+        fill.style.background = t.integrityPct > 60 ? '#2ecc8f' : t.integrityPct > 30 ? '#f09a00' : '#dc4545';
+      }
+      if (t.starsCollected !== this.lastStars) {
+        this.lastStars = t.starsCollected;
+        this.q('hud-stars-val').textContent = `${t.starsCollected}/3`;
+      }
+      if (t.coinsCollected !== this.lastCoins) {
+        this.lastCoins = t.coinsCollected;
+        this.q('hud-coins-val').textContent = String(t.coinsCollected);
+      }
+      const timerStr = `${t.timerSec.toFixed(1)}s`;
+      if (timerStr !== this.lastTimerStr) {
+        this.lastTimerStr = timerStr;
+        this.q('hud-timer').textContent = timerStr;
+      }
     });
 
     this.bus.on('resultReady', (res: ResultSummary) => {

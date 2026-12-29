@@ -72,6 +72,7 @@ export function buildProceduralTrack(
   groundY: number,
   preview = false,
   loader?: AssetLoader,
+  sharedPreviewMat?: THREE.Material,
 ): GeneratedTrack {
   const group = new THREE.Group();
   group.name = preview ? 'DrawnTrackPreview' : `DrawnTrack_${tool}`;
@@ -155,11 +156,11 @@ export function buildProceduralTrack(
     const br1 = pt(p1, n1, -thick, halfW);
     const bl1 = pt(p1, n1, -thick, -halfW);
 
-    // Top, Bottom, Front (+Z), Rear (-Z)
-    pushQuad(tl0, tl1, tr1, tr0, u0, u1, 0, 1);
-    pushQuad(bl0, br0, br1, bl1, u0, u1, 0, 1);
-    pushQuad(tr0, tr1, br1, br0, u0, u1, 0, 0.3);
-    pushQuad(tl0, bl0, bl1, tl1, u0, u1, 0, 0.3);
+    // Top (+Y), Bottom (-Y), Front (+Z), Rear (-Z) — strict CCW outward winding!
+    pushQuad(tl0, tr0, tr1, tl1, u0, u1, 0, 1);
+    pushQuad(bl0, bl1, br1, br0, u0, u1, 0, 1);
+    pushQuad(tr0, br0, br1, tr1, u0, u1, 0, 0.3);
+    pushQuad(tl0, tl1, bl1, bl0, u0, u1, 0, 0.3);
 
     // Smooth mitered low curb rails keeping wheels & suspension 100% visible!
     if (!preview) {
@@ -175,41 +176,42 @@ export function buildProceduralTrack(
         const cbl1 = pt(p1, n1, -0.02, zIn);
         const cbr1 = pt(p1, n1, -0.02, zOut);
 
-        pushQuad(ctl0, ctl1, ctr1, ctr0, u0, u1, 0, 0.16);
         if (side > 0) {
+          pushQuad(ctl0, ctr0, ctr1, ctl1, u0, u1, 0, 0.16);
+          pushQuad(ctr0, cbr0, cbr1, ctr1, u0, u1, 0, 0.16);
+          pushQuad(ctl0, ctl1, cbl1, cbl0, u0, u1, 0, 0.16);
+        } else {
+          pushQuad(ctr0, ctl0, ctl1, ctr1, u0, u1, 0, 0.16);
           pushQuad(ctr0, ctr1, cbr1, cbr0, u0, u1, 0, 0.16);
           pushQuad(ctl0, cbl0, cbl1, ctl1, u0, u1, 0, 0.16);
-        } else {
-          pushQuad(ctl0, ctl1, cbl1, cbl0, u0, u1, 0, 0.16);
-          pushQuad(ctr0, cbr0, cbr1, ctr1, u0, u1, 0, 0.16);
         }
       }
     }
 
-    // Continuous welded top + bottom collider ribbon
+    // Continuous welded top (+Y) + bottom (-Y) collider ribbon (strict CCW outward normals!)
     const base = colVerts.length / 3;
     colVerts.push(...tl0, ...tl1, ...tr1, ...tr0, ...bl0, ...bl1, ...br1, ...br0);
-    colIndices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-    colIndices.push(base + 4, base + 7, base + 6, base + 4, base + 6, base + 5);
+    colIndices.push(base, base + 3, base + 2, base, base + 2, base + 1);
+    colIndices.push(base + 4, base + 5, base + 6, base + 4, base + 6, base + 7);
   }
 
-  // Smooth end caps
+  // Smooth end caps (CCW outward: start faces -X, end faces +X)
   const capStart = points[0];
   const nStart = normals[0];
   const capEnd = points[points.length - 1];
   const nEnd = normals[points.length - 1];
   pushQuad(
     [capStart.x, capStart.y, -halfW],
-    [capStart.x, capStart.y, halfW],
-    [capStart.x - nStart.x * thick, capStart.y - nStart.y * thick, halfW],
     [capStart.x - nStart.x * thick, capStart.y - nStart.y * thick, -halfW],
+    [capStart.x - nStart.x * thick, capStart.y - nStart.y * thick, halfW],
+    [capStart.x, capStart.y, halfW],
     0, 1, 0, 1,
   );
   pushQuad(
     [capEnd.x, capEnd.y, halfW],
-    [capEnd.x, capEnd.y, -halfW],
-    [capEnd.x - nEnd.x * thick, capEnd.y - nEnd.y * thick, -halfW],
     [capEnd.x - nEnd.x * thick, capEnd.y - nEnd.y * thick, halfW],
+    [capEnd.x - nEnd.x * thick, capEnd.y - nEnd.y * thick, -halfW],
+    [capEnd.x, capEnd.y, -halfW],
     0, 1, 0, 1,
   );
 
@@ -224,14 +226,20 @@ export function buildProceduralTrack(
   const disposables: Array<{ dispose: () => void }> = [geo];
 
   let mat: THREE.Material;
+  let ownsMat = true;
   if (preview) {
-    mat = new THREE.MeshBasicMaterial({
-      color: 0x22f2e2,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
+    if (sharedPreviewMat) {
+      mat = sharedPreviewMat;
+      ownsMat = false;
+    } else {
+      mat = new THREE.MeshBasicMaterial({
+        color: 0x22f2e2,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+    }
   } else if (loader) {
     const map = loader.loadTexture(
       tool === 'boost'
@@ -254,14 +262,24 @@ export function buildProceduralTrack(
     const emissiveMap = tool === 'boost'
       ? loader.loadTexture('./assets/textures/pbr/T_BoostStrip_Emission.png', true, 1)
       : undefined;
-      mat = new THREE.MeshStandardMaterial({
+    const deckOrm = tool === 'boost'
+      ? undefined
+      : loader.loadORM(
+          tool === 'bridge'
+            ? './assets/textures/hyper/T_RustSteel_ORM.webp'
+            : './assets/textures/hyper/T_RoadDeck_Hyper_ORM.webp',
+          1,
+        );
+    mat = new THREE.MeshStandardMaterial({
       color: tool === 'boost' ? 0xffffff : tool === 'bridge' ? 0x808990 : 0x7a7e7c,
       map,
       normalMap,
       normalScale: new THREE.Vector2(1.65, 1.65),
+      ...(deckOrm ? { aoMap: deckOrm, aoMapIntensity: 0.65, roughnessMap: deckOrm } : {}),
+      ...(deckOrm && tool === 'bridge' ? { metalnessMap: deckOrm } : {}),
       ...(emissiveMap ? { emissiveMap } : {}),
-      roughness: tool === 'boost' ? 0.24 : tool === 'bridge' ? 0.30 : 0.34,
-      metalness: tool === 'bridge' ? 0.62 : tool === 'boost' ? 0.65 : 0.24,
+      roughness: deckOrm ? 1.0 : tool === 'boost' ? 0.24 : tool === 'bridge' ? 0.30 : 0.34,
+      metalness: tool === 'bridge' ? 0.88 : tool === 'boost' ? 0.65 : 0.24,
       envMapIntensity: 1.75,
       emissive: tool === 'boost' ? new THREE.Color(0x1fd8f5) : new THREE.Color(0x000000),
       emissiveIntensity: tool === 'boost' ? 1.35 : 0,
@@ -311,7 +329,7 @@ float brNoise(vec2 p) {
       emissiveIntensity: tool === 'boost' ? 0.85 : 0,
     });
   }
-  disposables.push(mat);
+  if (ownsMat) disposables.push(mat);
 
   const deckMesh = new THREE.Mesh(geo, mat);
   deckMesh.castShadow = !preview;
@@ -324,13 +342,18 @@ float brNoise(vec2 p) {
   if (!preview && tool !== 'boost') {
     const steelTex = loader?.loadTexture('./assets/textures/hyper/T_RustSteel_Albedo.png', true, 1);
     const steelNorm = loader?.loadTexture('./assets/textures/hyper/T_RustSteel_Normal.png', false, 1);
+    const steelOrm = loader?.loadORM('./assets/textures/hyper/T_RustSteel_ORM.webp', 1);
     const steelMat = new THREE.MeshStandardMaterial({
       color: 0x6c5646,
       map: steelTex ?? undefined,
       normalMap: steelNorm ?? undefined,
       normalScale: new THREE.Vector2(1.7, 1.7),
-      roughness: 0.48,
-      metalness: 0.58,
+      aoMap: steelOrm ?? undefined,
+      aoMapIntensity: 0.65,
+      roughnessMap: steelOrm ?? undefined,
+      metalnessMap: steelOrm ?? undefined,
+      roughness: steelOrm ? 1.0 : 0.48,
+      metalness: steelOrm ? 0.90 : 0.58,
       envMapIntensity: 1.4,
     });
     steelMat.onBeforeCompile = (shader) => {
@@ -353,6 +376,7 @@ float trsN(vec2 p) {
   diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.42, 0.19, 0.08), rust * 0.52);
 }`);
     };
+    steelMat.customProgramCacheKey = () => 'drawn_truss_steel_rust_v1';
     const gussetMat = new THREE.MeshStandardMaterial({
       color: 0x3b4248,
       roughness: 0.44,
@@ -380,7 +404,7 @@ float trsN(vec2 p) {
       const localT = Math.max(0, Math.min(1, (targetLen - cumLen[seg]) / sLen));
       const tx = THREE.MathUtils.lerp(points[seg].x, points[seg + 1].x, localT);
       const ty = THREE.MathUtils.lerp(points[seg].y, points[seg + 1].y, localT);
-      const topY = ty - thick * 0.92;
+      const topY = ty - thick * 1.15;
       topPts.push({ x: tx, y: topY });
 
       // Arch belly curve: deep at abutments (2.5m), graceful shallow crown at mid-span (0.85m)!
@@ -438,9 +462,9 @@ float trsN(vec2 p) {
 
     // Clean bolted steel upper side rail plates (replaces scattered tiny yellow dots!)
     const trimMat = new THREE.MeshStandardMaterial({
-      color: 0xd99b26,
-      roughness: 0.45,
-      metalness: 0.45,
+      color: 0xc88d22,
+      roughness: 0.48,
+      metalness: 0.42,
     });
     disposables.push(trimMat);
     for (let i = 0; i < points.length - 1; i += 2) {
@@ -448,10 +472,17 @@ float trsN(vec2 p) {
       const b = points[i + 1];
       const len = Math.hypot(b.x - a.x, b.y - a.y);
       const ang = Math.atan2(b.y - a.y, b.x - a.x);
-      for (const zSide of [-halfW - 0.02, halfW + 0.02]) {
+      const nx = (normals[i].x + normals[i + 1].x) * 0.5;
+      const ny = (normals[i].y + normals[i + 1].y) * 0.5;
+      const nLen = Math.hypot(nx, ny) || 1;
+      for (const zSide of [-halfW - 0.035, halfW + 0.035]) {
         const plate = new THREE.Mesh(unitBox, trimMat);
-        plate.scale.set(Math.min(0.45, len * 0.6), 0.12, 0.06);
-        plate.position.set((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - thick * 0.42, zSide);
+        plate.scale.set(Math.min(0.45, len * 0.6), 0.12, 0.05);
+        plate.position.set(
+          (a.x + b.x) * 0.5 - (nx / nLen) * thick * 0.52,
+          (a.y + b.y) * 0.5 - (ny / nLen) * thick * 0.52,
+          zSide,
+        );
         plate.rotation.z = ang;
         group.add(plate);
       }

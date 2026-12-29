@@ -3,11 +3,12 @@ export type DrawTool = 'ramp' | 'bridge' | 'boost';
 export type BiomeId =
   | 'rainforest'
   | 'hot_desert'
-  | 'canyon_day'
-  | 'canyon_sunset'
-  | 'industrial'
-  | 'frozen'
-  | 'canyon_dusk';
+  | 'alpine'
+  | 'savanna'
+  | 'taiga'
+  | 'wetland'
+  | 'mangrove'
+  | 'volcanic';
 export type FailReason = 'wrecked' | 'oob' | 'stuck' | 'spikes' | 'explosion' | 'timeout';
 
 export interface DrawValidationState {

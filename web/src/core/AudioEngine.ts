@@ -18,6 +18,8 @@ export class AudioEngine {
   private engineGain: GainNode | null = null;
   private ambientOsc: OscillatorNode | null = null;
   private ambientFilter: BiquadFilterNode | null = null;
+  private windFilter: BiquadFilterNode | null = null;
+  private windGain: GainNode | null = null;
   private settings: AudioSettings = { master: 0.8, music: 0.45, sfx: 0.85, muted: false };
   private unlocked = false;
 
@@ -70,6 +72,32 @@ export class AudioEngine {
       ambGain.connect(this.musicGain);
       this.ambientOsc.start();
 
+      // Filtered pink-ish noise ambient wind bed synced to WeatherDirector gust envelope
+      const noiseLen = Math.floor(this.ctx.sampleRate * 2.0);
+      const noiseBuf = this.ctx.createBuffer(1, noiseLen, this.ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < noiseLen; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + w * 0.029;
+        b1 = 0.985 * b1 + w * 0.032;
+        b2 = 0.950 * b2 + w * 0.048;
+        data[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + w * 0.06) * 1.4));
+      }
+      const windSrc = this.ctx.createBufferSource();
+      windSrc.buffer = noiseBuf;
+      windSrc.loop = true;
+      this.windFilter = this.ctx.createBiquadFilter();
+      this.windFilter.type = 'bandpass';
+      this.windFilter.frequency.value = 320;
+      this.windFilter.Q.value = 0.85;
+      this.windGain = this.ctx.createGain();
+      this.windGain.gain.value = 0.0;
+      windSrc.connect(this.windFilter);
+      this.windFilter.connect(this.windGain);
+      this.windGain.connect(this.musicGain);
+      windSrc.start();
+
       this.unlocked = true;
       this.applySettings(this.settings);
     } catch {
@@ -91,6 +119,21 @@ export class AudioEngine {
     const now = this.ctx.currentTime;
     this.ambientOsc.frequency.setTargetAtTime(isFrozen ? 112 : isIndustrial ? 54 : 74, now, 0.35);
     this.ambientFilter.frequency.setTargetAtTime(isFrozen ? 320 : isIndustrial ? 140 : 210, now, 0.35);
+  }
+
+  /** Modulates the ambient filtered-noise wind bed from WeatherDirector's live gust envelope. */
+  updateWind(active: boolean, windSpeed: number, gust: number, stormFactor: number): void {
+    if (!this.ctx || !this.windGain || !this.windFilter) return;
+    const now = this.ctx.currentTime;
+    if (!active || this.settings.muted) {
+      this.windGain.gain.setTargetAtTime(0, now, 0.25);
+      return;
+    }
+    const normWind = Math.max(0.2, Math.min(2.6, windSpeed));
+    const targetFreq = 200 + stormFactor * 260 + gust * 440 + (normWind - 0.5) * 90;
+    const targetGain = 0.015 + stormFactor * 0.042 + gust * 0.055 * (0.55 + stormFactor * 0.45);
+    this.windFilter.frequency.setTargetAtTime(Math.min(1400, targetFreq), now, 0.25);
+    this.windGain.gain.setTargetAtTime(Math.min(0.14, targetGain), now, 0.25);
   }
 
   updateEngine(active: boolean, speedMps: number, boosting: boolean): void {

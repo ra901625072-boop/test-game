@@ -36,11 +36,11 @@ UnityProject/crashlytics-build.properties
 Thumbs.db
 desktop.ini
 
-# Web dependencies & build output (built on Render via npm ci && npm run build)
+# Web dependencies & build output (built on Vercel via npm --prefix web ci && npm --prefix web run build)
 web/node_modules/
 web/dist/
 
-# Non-web folders (excluded so only web game + render.yaml push to GitHub)
+# Non-web folders (excluded so only web game + vercel.json push to GitHub)
 BlenderSource/
 UnityProject/
 concept art/

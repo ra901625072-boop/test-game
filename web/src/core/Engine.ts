@@ -1,14 +1,13 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { BIOME_SCRIPTS, type BiomeColorScript } from '../shaders/ArcaneRealismMaterial.ts';
 import { createArcaneGradePass } from '../shaders/ArcaneGradePass.ts';
-import { createRainforestSkyMaterial } from '../shaders/RainforestSkyDome.ts';
-import { createDesertSkyMaterial } from '../shaders/DesertSkyDome.ts';
+import { BIOME_BACKDROPS } from '../world/CycloramaBackdropWorld.ts';
 import type { BiomeId } from './EventBus.ts';
 import type { GraphicsQuality, QualityMode } from './SaveStore.ts';
 import { detectIsMobile, probeDeviceProfile, type DeviceProfile } from './DeviceProfiler.ts';
@@ -37,19 +36,27 @@ export class Engine {
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
   public readonly composer: EffectComposer;
-  public readonly gtaoPass: GTAOPass;
+  public readonly sanitizePass: ShaderPass;
   public readonly bloomPass: UnrealBloomPass;
   public readonly gradePass: ShaderPass;
   private envRT: THREE.WebGLRenderTarget | null = null;
+  private readonly envRTCache = new Map<BiomeId, THREE.WebGLRenderTarget>();
+  private static readonly MAX_CACHED_ENVS = 3; // Active biome + 2 recent biomes warm; evicts older PMREM RTs!
+  private readonly envPromiseCache = new Map<BiomeId, Promise<THREE.WebGLRenderTarget>>();
+  private readonly rgbeLoader = new RGBELoader();
+  private envRequestToken = 0;
   private onResizeBound: () => void;
   private onContextLostBound: (e: Event) => void;
   private onContextRestoredBound: () => void;
   private contextLost = false;
-  private currentBiome: BiomeId = 'industrial';
+  private currentBiome: BiomeId = 'rainforest';
   private parityNeutral = false;
   private savedToneMapping: THREE.ToneMapping = THREE.AgXToneMapping;
-  private savedGradeEnabled = true;
-  private savedGtaoEnabled = false;
+  private savedBloomEnabled = true;
+  private savedSanitizeEnabled = true;
+  private lastViewportW = 0;
+  private lastViewportH = 0;
+  private lastViewportDpr = 0;
   private readonly frameTimesMs: number[] = [];
   private readonly sortedTimesMs: number[] = [];
   private healthyStreak = 0;
@@ -93,40 +100,16 @@ export class Engine {
     this.camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.25, 1800);
     this.camera.position.set(4, 8, 34);
 
-    // Post-processing pipeline (Render -> GTAO on Ultra -> Selective HDR Bloom -> Film Grade -> AgX OutputPass)
-    const initScript = BIOME_SCRIPTS.industrial;
+    // Post-processing pipeline (ALWAYS active across ALL tiers & mobile -> zero color-grade disappearance!):
+    // Render -> [Sanitize -> Alpha-Safe HDR Bloom on desktop high/ultra] -> Neutral-First Grade -> AgX/Neutral OutputPass
+    const initScript = BIOME_SCRIPTS.rainforest;
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
-    this.gtaoPass = new GTAOPass(this.scene, this.camera, Math.max(256, Math.floor(window.innerWidth * 0.5)), Math.max(256, Math.floor(window.innerHeight * 0.5)));
-    this.gtaoPass.output = GTAOPass.OUTPUT.Default;
-    this.gtaoPass.blendIntensity = 0.44;
-    this.gtaoPass.updateGtaoMaterial({ radius: 1.4, distanceExponent: 1.4, thickness: 1.2, samples: 12 });
-    // Skip transparent layers, sprites, sky dome, rain, god rays & planar mirrors inside GTAO normal/depth pass!
-    const origOverrideVis = this.gtaoPass.overrideVisibility.bind(this.gtaoPass);
-    this.gtaoPass.overrideVisibility = () => {
-      origOverrideVis();
-      this.scene.traverse((obj) => {
-        if (!obj.visible) return;
-        const anyObj = obj as unknown as Record<string, unknown>;
-        if (anyObj.isWater || anyObj.isReflector || anyObj.isSprite || obj.userData?.skipGTAO || obj.name.includes('SkyDome')) {
-          obj.visible = false;
-          return;
-        }
-        if (obj instanceof THREE.Mesh) {
-          const mat = obj.material;
-          if (!Array.isArray(mat) && (mat.transparent || (mat as THREE.MeshStandardMaterial).alphaTest > 0)) {
-            obj.visible = false;
-          }
-        }
-      });
-    };
-    this.gtaoPass.enabled = false;
-    this.composer.addPass(this.gtaoPass);
-
-    // Sanitize NaN / Inf / negative HDR values BEFORE UnrealBloomPass so a single
-    // grazing pixel can NEVER smear into a black rectangle across the bloom mip pyramid!
-    const sanitizePass = new ShaderPass({
+    // Sanitize NaN / Inf / negative HDR values BEFORE UnrealBloomPass while preserving alpha!
+    // Alpha encodes layer identity: 0.0 = cyclorama backdrop dome (already tone-mapped plate with inverse curve),
+    // 1.0 = foreground 3D geometry / particles. Preserving alpha keeps sky plates out of bloom mips!
+    this.sanitizePass = new ShaderPass({
       uniforms: { tDiffuse: { value: null } },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -140,25 +123,48 @@ export class Engine {
         }
         void main() {
           vec4 s = texture2D(tDiffuse, vUv);
-          gl_FragColor = vec4(safeCh(s.r), safeCh(s.g), safeCh(s.b), 1.0);
+          gl_FragColor = vec4(safeCh(s.r), safeCh(s.g), safeCh(s.b), clamp(s.a, 0.0, 1.0));
         }
       `,
     });
-    this.composer.addPass(sanitizePass);
+    this.composer.addPass(this.sanitizePass);
 
-    // Half-resolution bloom mip chain: ~4x lower GPU fillrate with softer, cleaner glow halos!
+    // 0.35x resolution bloom mip chain with alpha mask: skips backdrop dome (a < 0.5) so inverse-AgX
+    // sky whites NEVER bleed milky bloom halos across silhouettes — only foreground HDR emissives bloom!
     this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(Math.max(1, Math.floor(window.innerWidth * 0.5)), Math.max(1, Math.floor(window.innerHeight * 0.5))),
-      0.24,
-      0.52,
-      1.12,
+      new THREE.Vector2(Math.max(1, Math.floor(window.innerWidth * 0.35)), Math.max(1, Math.floor(window.innerHeight * 0.35))),
+      0.20,
+      0.48,
+      1.24,
     );
+    this.bloomPass.materialHighPassFilter.fragmentShader = /* glsl */ `
+      uniform sampler2D tDiffuse;
+      uniform vec3 defaultColor;
+      uniform float defaultOpacity;
+      uniform float luminosityThreshold;
+      uniform float smoothWidth;
+      varying vec2 vUv;
+      void main() {
+        vec4 texel = texture2D(tDiffuse, vUv);
+        // Backdrop dome writes alpha=0.0 so inverse-tonemap HDR cloud whites never bloom-bleed!
+        if (texel.a < 0.5) {
+          gl_FragColor = vec4(defaultColor, defaultOpacity);
+          return;
+        }
+        vec3 luma = vec3(0.299, 0.587, 0.114);
+        float v = dot(texel.xyz, luma);
+        vec4 outputColor = vec4(defaultColor.rgb, defaultOpacity);
+        float alpha = smoothstep(luminosityThreshold, luminosityThreshold + smoothWidth, v);
+        gl_FragColor = mix(outputColor, texel, alpha);
+      }
+    `;
+    this.bloomPass.materialHighPassFilter.needsUpdate = true;
     this.composer.addPass(this.bloomPass);
     this.gradePass = createArcaneGradePass(initScript);
     this.composer.addPass(this.gradePass);
     this.composer.addPass(new OutputPass());
 
-    this.applyBiomeEnvironment('industrial');
+    this.applyBiomeEnvironment('rainforest');
 
     this.onResizeBound = () => this.resize();
     this.onContextLostBound = (e: Event) => {
@@ -167,123 +173,125 @@ export class Engine {
     };
     this.onContextRestoredBound = () => {
       this.contextLost = false;
+      this.disposeEnvCache();
       this.applyBiomeEnvironment(this.currentBiome);
-      this.resize();
+      this.resize(true);
     };
     window.addEventListener('resize', this.onResizeBound);
     this.canvas.addEventListener('webglcontextlost', this.onContextLostBound);
     this.canvas.addEventListener('webglcontextrestored', this.onContextRestoredBound);
   }
 
-  /** Builds a custom theatrical warm-vs-cool PMREM environment matching the active biome. */
+  private disposeEnvCache(): void {
+    this.envRequestToken++;
+    for (const rt of this.envRTCache.values()) rt.dispose();
+    this.envRTCache.clear();
+    this.envPromiseCache.clear();
+    this.envRT = null;
+  }
+
+  private touchEnvCache(biome: BiomeId, rt: THREE.WebGLRenderTarget): void {
+    this.envRTCache.delete(biome);
+    this.envRTCache.set(biome, rt);
+    while (this.envRTCache.size > Engine.MAX_CACHED_ENVS) {
+      let evicted = false;
+      for (const [oldBiome, oldRt] of this.envRTCache) {
+        if (oldBiome === this.currentBiome) continue;
+        this.envRTCache.delete(oldBiome);
+        if (this.envRT !== oldRt) oldRt.dispose();
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
+
+  /** Preload & bake a biome's true equirectangular Radiance .hdr via PMREM (disposes raw HDR + generator immediately!). */
+  preloadBiomeEnvironment(biome: BiomeId): Promise<THREE.WebGLRenderTarget> {
+    const cached = this.envRTCache.get(biome);
+    if (cached) {
+      this.touchEnvCache(biome, cached);
+      return Promise.resolve(cached);
+    }
+    const inflight = this.envPromiseCache.get(biome);
+    if (inflight) return inflight;
+    const startToken = this.envRequestToken;
+    const url = `./assets/hdri/env_${biome}.hdr`;
+    const promise = new Promise<THREE.WebGLRenderTarget>((resolve, reject) => {
+      this.rgbeLoader.load(
+        url,
+        (hdrTex) => {
+          hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+          const pmrem = new THREE.PMREMGenerator(this.renderer);
+          pmrem.compileEquirectangularShader();
+          const rt = pmrem.fromEquirectangular(hdrTex);
+          // Immediately dispose raw HDR source texture and PMREMGenerator per T2 rules!
+          hdrTex.dispose();
+          pmrem.dispose();
+          if (startToken !== this.envRequestToken) {
+            rt.dispose();
+            resolve(rt);
+            return;
+          }
+          this.envPromiseCache.delete(biome);
+          if (this.currentBiome === biome) {
+            this.envRT = rt;
+            this.scene.environment = rt.texture;
+          }
+          this.touchEnvCache(biome, rt);
+          resolve(rt);
+        },
+        undefined,
+        (err) => {
+          this.envPromiseCache.delete(biome);
+          reject(err);
+        },
+      );
+    });
+    this.envPromiseCache.set(biome, promise);
+    return promise;
+  }
+
+  /** Applies biome atmosphere & equirectangular HDRI PMREM environment (instant on cache hit, zero flat box cards!). */
   applyBiomeEnvironment(biome: BiomeId): BiomeColorScript {
     this.currentBiome = biome;
     const script = BIOME_SCRIPTS[biome];
-    this.renderer.toneMappingExposure = script.exposure;
-    this.bloomPass.strength = script.bloomStrength * 0.56;
+    const bp = BIOME_BACKDROPS[biome];
+    if (this.parityNeutral) {
+      this.savedToneMapping = THREE.AgXToneMapping;
+    } else {
+      this.renderer.toneMapping = THREE.AgXToneMapping;
+    }
+    this.renderer.toneMappingExposure = bp.exposure;
+    this.bloomPass.strength = bp.bloomStrength;
+    this.bloomPass.threshold = bp.bloomThreshold;
+
+    // Biome-calibrated neutral-first photographic grading (consistent across ALL tiers!)
     this.gradePass.uniforms.uSplitShadow.value.copy(script.splitShadow);
     this.gradePass.uniforms.uSplitHighlight.value.copy(script.splitHighlight);
     this.gradePass.uniforms.uVignetteColor.value.copy(script.vignetteColor);
-    if (biome === 'hot_desert') {
-      if (!this.parityNeutral) this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.gradePass.uniforms.uContrast.value = 0.26;
-      this.gradePass.uniforms.uSaturation.value = 1.18;
-      this.gradePass.uniforms.uVignetteIntensity.value = 0.20;
-    } else if (biome === 'rainforest') {
-      if (!this.parityNeutral) this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.gradePass.uniforms.uContrast.value = 0.28;
-      this.gradePass.uniforms.uSaturation.value = 1.16;
-      this.gradePass.uniforms.uVignetteIntensity.value = 0.28;
+    this.gradePass.uniforms.uContrast.value = bp.gradeContrast;
+    this.gradePass.uniforms.uSaturation.value = bp.gradeSaturation;
+    this.gradePass.uniforms.uVignetteIntensity.value = bp.gradeVignette;
+    this.gradePass.uniforms.uGrain.value = 0.0;
+    this.gradePass.uniforms.uExposure.value = bp.exposure;
+    this.gradePass.uniforms.uToneMappingMode.value = this.parityNeutral ? 1.0 : 0.0;
+
+    this.scene.fog = new THREE.FogExp2(bp.fogHex, bp.fogDensity);
+    this.scene.background = new THREE.Color(bp.skyTopHex);
+    this.scene.environmentIntensity = bp.iblIntensity;
+
+    const cachedRT = this.envRTCache.get(biome);
+    if (cachedRT) {
+      this.envRT = cachedRT;
+      this.scene.environment = cachedRT.texture;
+      this.touchEnvCache(biome, cachedRT);
     } else {
-      if (!this.parityNeutral) this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.gradePass.uniforms.uContrast.value = 0.16;
-      this.gradePass.uniforms.uSaturation.value = 1.06;
-      this.gradePass.uniforms.uVignetteIntensity.value = 0.18;
+      // Async load real .hdr probe (falls back smoothly to previous env only while fetching first time)
+      this.preloadBiomeEnvironment(biome).catch((err) => {
+        console.warn(`[Engine] HDRI load failed for ${biome}:`, err);
+      });
     }
-
-    this.scene.fog = new THREE.FogExp2(script.fogColor.getHex(), script.fogDensity);
-    this.scene.background = script.skyMid.clone();
-
-    // High-contrast HDRI-equivalent PMREM environment bake matching the active biome sky dome 1:1
-    if (this.envRT) {
-      this.envRT.dispose();
-      this.envRT = null;
-    }
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const envScene = new THREE.Scene();
-
-    if (biome === 'rainforest') {
-      // Bake the actual 360° procedural monsoon HDRI sky dome + high-energy solar lobe & emerald bounce!
-      const skyGeo = new THREE.SphereGeometry(20, this.isMobile ? 24 : 48, this.isMobile ? 12 : 24);
-      const skyMat = createRainforestSkyMaterial(script.sunDir, true, this.isMobile);
-      envScene.add(new THREE.Mesh(skyGeo, skyMat));
-
-      const addIBLPanel = (color: THREE.Color, pos: [number, number, number], scale: [number, number, number], intensity: number) => {
-        const m = new THREE.MeshBasicMaterial({ color: color.clone().multiplyScalar(intensity) });
-        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), m);
-        mesh.position.set(...pos);
-        mesh.scale.set(...scale);
-        mesh.lookAt(0, 0, 0);
-        envScene.add(mesh);
-      };
-      // Crisp automotive specular highlight strip reflecting cleanly across wet concrete & car clearcoat
-      addIBLPanel(new THREE.Color(0xffe7ae), [14, 10, -14], [6, 4.5, 1], 6.5);
-      addIBLPanel(new THREE.Color(0xd2e2de), [0, 14, 8], [16, 2.5, 1], 2.4);
-      this.envRT = pmrem.fromScene(envScene, 0.015);
-      this.scene.environment = this.envRT.texture;
-      this.scene.environmentIntensity = 1.32;
-    } else if (biome === 'hot_desert') {
-      // High-dynamic-range PMREM IBL baked from golden-hour sunset desert sky (~15° left-side sun!)
-      const sunsetSunDir = new THREE.Vector3(-0.94, 0.26, 0.16).normalize();
-      const skyGeo = new THREE.SphereGeometry(20, this.isMobile ? 24 : 48, this.isMobile ? 12 : 24);
-      const skyMat = createDesertSkyMaterial(sunsetSunDir, true, this.isMobile);
-      envScene.add(new THREE.Mesh(skyGeo, skyMat));
-
-      const addIBLPanel = (color: THREE.Color, pos: [number, number, number], scale: [number, number, number], intensity: number) => {
-        const m = new THREE.MeshBasicMaterial({ color: color.clone().multiplyScalar(intensity) });
-        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), m);
-        mesh.position.set(...pos);
-        mesh.scale.set(...scale);
-        mesh.lookAt(0, 0, 0);
-        envScene.add(mesh);
-      };
-      // Blazing golden sunset key lobe + deep indigo zenith + soft rose opposite + restrained terracotta ground bounce
-      addIBLPanel(new THREE.Color(0xffa94d), [-18, 5.2, 3.2], [8.5, 4.5, 1], 9.2);
-      addIBLPanel(new THREE.Color(0x3f64b8), [6, 16, -4], [30, 22, 1], 1.45);
-      addIBLPanel(new THREE.Color(0xa66478), [18, 5, -10], [22, 14, 1], 0.72);
-      addIBLPanel(new THREE.Color(0x824c2d), [0, -14, 0], [32, 32, 1], 0.36);
-      this.envRT = pmrem.fromScene(envScene, 0.015);
-      this.scene.environment = this.envRT.texture;
-      this.scene.environmentIntensity = 0.56;
-    } else {
-      envScene.background = script.skyMid.clone().multiplyScalar(0.95);
-      const makePanel = (color: THREE.Color, pos: [number, number, number], scale: [number, number, number], intensity = 3.0) => {
-        const m = new THREE.MeshBasicMaterial({ color: color.clone().multiplyScalar(intensity) });
-        const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), m);
-        mesh.position.set(...pos);
-        mesh.scale.set(...scale);
-        mesh.lookAt(0, 0, 0);
-        envScene.add(mesh);
-      };
-      makePanel(script.skyZenith, [0, 22, 0], [42, 42, 1], 1.6);
-      makePanel(script.warmKeyColor, [-20, 10, 6], [12, 8, 1], 7.8);
-      makePanel(new THREE.Color(0xfff4df), [0, 16, 10], [28, 3.0, 1], 4.0);
-      makePanel(new THREE.Color(0x7cb8e8), [18, 10, -14], [26, 12, 1], 3.2);
-      makePanel(new THREE.Color(0xffbe6b), [-12, -8, 4], [24, 14, 1], 1.4);
-      makePanel(script.shadowTint, [4, -12, 0], [44, 44, 1], 0.55);
-
-      this.envRT = pmrem.fromScene(envScene, 0.02);
-      this.scene.environment = this.envRT.texture;
-      this.scene.environmentIntensity = 1.25;
-    }
-
-    envScene.traverse((o) => {
-      if (o instanceof THREE.Mesh) {
-        o.geometry.dispose();
-        (o.material as THREE.Material).dispose();
-      }
-    });
-    pmrem.dispose();
     return script;
   }
 
@@ -303,15 +311,23 @@ export class Engine {
     this.gradePass.uniforms.uCA.value = 0;
   }
 
-  resize(): void {
+  resize(force = false): void {
     const w = window.innerWidth;
     const h = Math.max(1, window.innerHeight);
+    const dpr = this.renderer.getPixelRatio();
+    if (!force && w === this.lastViewportW && h === this.lastViewportH && dpr === this.lastViewportDpr) {
+      return;
+    }
+    this.lastViewportW = w;
+    this.lastViewportH = h;
+    this.lastViewportDpr = dpr;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    this.composer.setSize(w, h);
-    this.gtaoPass.setSize(Math.max(256, Math.floor(w * 0.5)), Math.max(256, Math.floor(h * 0.5)));
-    this.bloomPass.setSize(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
+    if (this.useComposer) {
+      this.composer.setSize(w, h);
+      this.bloomPass.setSize(Math.max(1, Math.floor(w * 0.35)), Math.max(1, Math.floor(h * 0.35)));
+    }
   }
 
   /** True when the active device/tier should use lean shaders & geometry. */
@@ -356,61 +372,48 @@ export class Engine {
     const prevComposer = this.useComposer;
     this.quality = quality;
     const m = this.isMobile;
+    // Unified Linear Color Pipeline: keep EffectComposer + GradePass + OutputPass ON at ALL tiers
+    // (including mobile & low!) so color grading, exposure, and tone mapping NEVER disappear or jump!
+    // Only DPR, shadow map, and expensive multi-mip UnrealBloomPass scale with hardware tier.
+    this.useComposer = true;
     if (quality === 'ultra' && !m) {
       this.activeDprCap = Math.min(window.devicePixelRatio || 1, 2);
-      this.useComposer = true;
       this.renderer.shadowMap.enabled = true;
-      this.gtaoPass.enabled = !this.parityNeutral;
-      this.savedGtaoEnabled = true;
-      this.bloomPass.enabled = true;
-      this.gradePass.enabled = !this.parityNeutral;
-      this.savedGradeEnabled = true;
+      this.savedBloomEnabled = true;
+      this.savedSanitizeEnabled = true;
     } else if (quality === 'high' && !m) {
       this.activeDprCap = Math.min(window.devicePixelRatio || 1, 1.5);
-      this.useComposer = true;
       this.renderer.shadowMap.enabled = true;
-      this.gtaoPass.enabled = false;
-      this.savedGtaoEnabled = false;
-      this.bloomPass.enabled = true;
-      this.gradePass.enabled = !this.parityNeutral;
-      this.savedGradeEnabled = true;
+      this.savedBloomEnabled = true;
+      this.savedSanitizeEnabled = true;
     } else if (m && (quality === 'ultra' || quality === 'high')) {
-      // Mobile TBDR fast-path: bypass 5-pass HalfFloat EffectComposer & 11-pass bloom!
-      // Direct renderer.render keeps crisp native AgX tone mapping + shadows at 4x higher FPS!
       this.activeDprCap = quality === 'ultra' ? Math.min(window.devicePixelRatio || 1, 1.15) : 1.0;
-      this.useComposer = false;
       this.renderer.shadowMap.enabled = true;
-      this.gtaoPass.enabled = false;
-      this.savedGtaoEnabled = false;
-      this.bloomPass.enabled = false;
-      this.gradePass.enabled = false;
-      this.savedGradeEnabled = false;
+      this.savedBloomEnabled = false;
+      this.savedSanitizeEnabled = false;
     } else if (quality === 'medium') {
       this.activeDprCap = m ? 0.95 : 1.0;
-      this.useComposer = false;
-      this.renderer.shadowMap.enabled = !m; // Skip shadows on mobile medium -> massive GPU savings!
-      this.gtaoPass.enabled = false;
-      this.savedGtaoEnabled = false;
-      this.bloomPass.enabled = false;
-      this.gradePass.enabled = false;
-      this.savedGradeEnabled = false;
+      this.renderer.shadowMap.enabled = !m;
+      this.savedBloomEnabled = false;
+      this.savedSanitizeEnabled = false;
     } else {
       this.activeDprCap = m ? 0.75 : 1.0;
-      this.useComposer = false;
       this.renderer.shadowMap.enabled = false;
-      this.gtaoPass.enabled = false;
-      this.savedGtaoEnabled = false;
-      this.bloomPass.enabled = false;
-      this.gradePass.enabled = false;
-      this.savedGradeEnabled = false;
+      this.savedBloomEnabled = false;
+      this.savedSanitizeEnabled = false;
     }
+    this.bloomPass.enabled = this.savedBloomEnabled && !this.parityNeutral;
+    this.sanitizePass.enabled = this.savedSanitizeEnabled && !this.parityNeutral;
+    // Keep gradePass active in parityNeutral with uBypass=1.0 so alpha=0.0 sky pixels become opaque a=1.0 for OutputPass!
+    this.gradePass.enabled = true;
+    this.gradePass.uniforms.uBypass.value = this.parityNeutral ? 1.0 : 0.0;
     if (prevShadow !== this.renderer.shadowMap.enabled) {
       this.renderer.shadowMap.needsUpdate = true;
     }
     this.renderer.setPixelRatio(this.activeDprCap);
     this.frameTimesMs.length = 0;
     this.lastDprStepAt = performance.now();
-    this.resize();
+    this.resize(prevComposer !== this.useComposer);
     if (
       autoChanged ||
       prevQuality !== this.quality ||
@@ -503,18 +506,27 @@ export class Engine {
     this.parityNeutral = enabled;
     if (enabled) {
       this.savedToneMapping = this.renderer.toneMapping;
-      this.savedGradeEnabled = this.gradePass.enabled;
-      this.savedGtaoEnabled = this.gtaoPass.enabled;
       this.renderer.toneMapping = THREE.NeutralToneMapping;
-      this.gradePass.enabled = false;
-      this.gtaoPass.enabled = false;
       this.bloomPass.enabled = false;
+      this.sanitizePass.enabled = false;
+      this.gradePass.enabled = true;
+      this.gradePass.uniforms.uBypass.value = 1.0;
+      this.gradePass.uniforms.uToneMappingMode.value = 1.0;
     } else {
       this.renderer.toneMapping = this.savedToneMapping;
-      this.gradePass.enabled = this.savedGradeEnabled;
-      this.gtaoPass.enabled = this.savedGtaoEnabled;
-      this.bloomPass.enabled = this.quality !== 'low';
+      this.gradePass.enabled = true;
+      this.gradePass.uniforms.uBypass.value = 0.0;
+      this.bloomPass.enabled = this.savedBloomEnabled;
+      this.sanitizePass.enabled = this.savedSanitizeEnabled;
+      this.gradePass.uniforms.uToneMappingMode.value = 0.0;
     }
+  }
+
+  getToneMappingState(): { isNeutral: boolean; exposure: number } {
+    return {
+      isNeutral: this.parityNeutral || this.renderer.toneMapping === THREE.NeutralToneMapping,
+      exposure: this.renderer.toneMappingExposure,
+    };
   }
 
   getRenderStats(): {
@@ -528,6 +540,8 @@ export class Engine {
     parityNeutral: boolean;
     isMobile: boolean;
     useComposer: boolean;
+    gradeEnabled: boolean;
+    bloomEnabled: boolean;
   } {
     const info = this.renderer.info;
     return {
@@ -540,7 +554,9 @@ export class Engine {
       toneMapping: this.renderer.toneMapping === THREE.NeutralToneMapping ? 'Neutral' : this.renderer.toneMapping === THREE.AgXToneMapping ? 'AgX' : 'ACESFilmic',
       parityNeutral: this.parityNeutral,
       isMobile: this.isMobile,
-      useComposer: this.useComposer && !this.parityNeutral,
+      useComposer: this.useComposer,
+      gradeEnabled: this.gradePass.enabled && this.gradePass.uniforms.uBypass.value < 0.5,
+      bloomEnabled: this.bloomPass.enabled,
     };
   }
 
@@ -579,21 +595,17 @@ export class Engine {
   render(): void {
     if (this.contextLost) return;
     this.renderer.info.reset();
-    if (this.useComposer && !this.parityNeutral) {
-      this.composer.render();
-    } else {
-      // Zero-overhead single-pass native AgX render for mobile & low/medium tiers!
-      this.renderer.render(this.scene, this.camera);
-    }
+    // Always render through EffectComposer + OutputPass (including low, mobile, and parityNeutral)
+    // so linear HDR, custom ShaderMaterials (dome, particles, cloth), and AgX/Neutral stay 100% unified!
+    this.composer.render();
   }
 
   dispose(): void {
     window.removeEventListener('resize', this.onResizeBound);
     this.canvas.removeEventListener('webglcontextlost', this.onContextLostBound);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestoredBound);
-    this.gtaoPass.dispose();
     this.composer.dispose();
-    this.envRT?.dispose();
+    this.disposeEnvCache();
     this.scene.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry?.dispose();

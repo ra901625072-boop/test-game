@@ -7,24 +7,18 @@ import { SURFACE_SPECS } from '../physics/SurfaceMaterials.ts';
 import type { LevelDefinition } from '../world/levels/types.ts';
 import type { AssetLoader } from '../world/AssetLoader.ts';
 import { applyArcaneRealism, type BiomeColorScript } from '../shaders/ArcaneRealismMaterial.ts';
-import { BiomeBuilder } from '../world/BiomeBuilder.ts';
-import { createArcaneSkyDome } from '../shaders/ArcaneSkyDome.ts';
-import { createPhotorealSkyDome, type CanyonSkyVariant } from '../shaders/PhotorealSkyDome.ts';
-import { createRainforestSkyDome } from '../shaders/RainforestSkyDome.ts';
-import { createDesertSkyDome } from '../shaders/DesertSkyDome.ts';
-import { createArcaneWater } from '../shaders/ArcaneWaterShader.ts';
-import { buildPhotorealCanyon, type PhotorealCanyonResult } from '../world/PhotorealCanyon.ts';
-import { buildDesertWorld, type DesertDeckAnchors, type DesertWorldResult } from '../world/DesertWorld.ts';
 import {
-  buildRainforestWorld,
   createContactAOTexture,
   createSoftFoamTexture,
   createWetConcreteRoughnessMap,
   createWetPlankMaps,
-  type RainforestDeckAnchors,
-  type RainforestWorldResult,
-} from '../world/RainforestWorld.ts';
-import { createPlanarPuddleReflector, type PuddleReflectorHandle } from '../shaders/PlanarPuddleReflector.ts';
+} from '../world/DeckSurfaceMaps.ts';
+import {
+  BIOME_BACKDROPS,
+  buildCycloramaBackdropWorld,
+  type BackdropDeckAnchors,
+  type CycloramaBackdropResult,
+} from '../world/CycloramaBackdropWorld.ts';
 import { mergeStaticMeshesByMaterial } from '../world/mergeStaticMeshes.ts';
 import { ParticleFX } from '../shaders/ParticleFX.ts';
 import { DrawController } from './DrawController.ts';
@@ -56,20 +50,15 @@ export class GameLoop {
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpVel = new THREE.Vector3();
 
-  private skyDome: { mesh: THREE.Mesh; update: (t: number) => void; dispose: () => void } | null = null;
-  private waterFloor: { mesh: THREE.Mesh; update: (t: number) => void; dispose: () => void } | null = null;
-  private photorealCanyon: PhotorealCanyonResult | null = null;
-  private rainforestWorld: RainforestWorldResult | null = null;
-  private desertWorld: DesertWorldResult | null = null;
+  private cycloramaWorld: CycloramaBackdropResult | null = null;
+  private bounceLight: THREE.DirectionalLight | null = null;
   private brushTex: THREE.Texture | null = null;
-  private biomeBuilder = new BiomeBuilder();
-  private balloons: Array<{ obj: THREE.Object3D; baseY: number; phase: number }> = [];
-  private foamRings: Array<{ mesh: THREE.Mesh; phase: number }> = [];
+  private heroGantry: THREE.Object3D | null = null;
+  private flareTex: THREE.CanvasTexture | null = null;
   private levelDisposables: Array<{ dispose: () => void }> = [];
-  private puddleReflectors: PuddleReflectorHandle[] = [];
-  private animatedMaterials: THREE.ShaderMaterial[] = [];
+  private animatedTimeUniforms: Array<{ value: number }> = [];
+  private animatedGustUniforms: Array<{ value: number }> = [];
   private beaconFlares: THREE.Sprite[] = [];
-  private mirrorGuard: { isReflecting: boolean; skipObjects?: THREE.Object3D[]; puddleSkipObjects?: THREE.Object3D[] } = { isReflecting: false };
   private shadowDirty = true;
   private waterSplashTriggered = false;
   // Kinematic cinematic car drive-in entry state (Drive -> Brake Hold -> Full-Frame Zoom-Out)
@@ -90,13 +79,12 @@ export class GameLoop {
   private readonly ENTRY_DRIVE_END = 1.30;
   private readonly ENTRY_HOLD_END = 1.58;
   private readonly ENTRY_ZOOM_END = 2.95;
-  private chimneyTops: Array<{ x: number; y: number; z: number }> = [];
-  private chimneyTimer = 0;
   private lbTopEl: HTMLElement | null = null;
   private lbBotEl: HTMLElement | null = null;
   private hudScrEl: HTMLElement | null = null;
   private lastLetterboxStr = '';
   private lastHudOpacityStr = '';
+  private readonly tmpFxPos = { x: 0, y: 0, z: 0 };
 
   public readonly drawController: DrawController;
   public readonly vehicle: VehicleRig;
@@ -120,7 +108,7 @@ export class GameLoop {
     this.vehicle = new VehicleRig(this.engine.scene, this.physics, this.bus);
     this.props = new DestructibleProps(this.engine.scene, this.physics, this.bus);
     this.cameraRig = new StuntCameraRig(this.engine.camera);
-    this.fx = new ParticleFX(this.engine.scene);
+    this.fx = new ParticleFX(this.engine.scene, this.engine.isMobile);
 
     this.bus.on('impact', ({ intensity, worldPos, heavy }) => {
       this.cameraRig.triggerImpact(intensity, heavy);
@@ -161,188 +149,163 @@ export class GameLoop {
   }
 
   async initAssets(): Promise<void> {
-    await this.biomeBuilder.init(this.loader);
-    this.brushTex = this.biomeBuilder.getBrushTexture();
-    const script = this.engine.applyBiomeEnvironment('industrial');
-    await Promise.all([
+    this.brushTex = this.loader.loadTexture('./assets/textures/arcane/T_Arcane_BrushDetail_Gray.png', false, 1);
+    const script = this.engine.applyBiomeEnvironment('rainforest');
+    const [, , factoryRes] = await Promise.allSettled([
       this.vehicle.loadHeroModel(this.loader, script, this.brushTex),
       this.props.initAssets(this.loader),
+      this.loader.loadGLTF('./assets/models/l09_factory_kit.glb'),
     ]);
-  }
-
-  private getCanyonVariant(level: LevelDefinition): CanyonSkyVariant | null {
-    if (level.biome === 'canyon_day') return 'day';
-    if (level.biome === 'canyon_sunset') return 'sunset';
-    if (level.biome === 'canyon_dusk') return 'dusk';
-    return null;
-  }
-
-  private isPhotorealBiome(level: LevelDefinition): boolean {
-    return this.getCanyonVariant(level) !== null || level.biome === 'rainforest' || level.biome === 'hot_desert';
-  }
-
-  private setupLighting(script: BiomeColorScript, level: LevelDefinition): void {
-    // Clear previous lights
-    while (this.lightsGroup.children.length > 0) this.lightsGroup.remove(this.lightsGroup.children[0]);
-
-    const canyonVariant = this.getCanyonVariant(level);
-    const isRainforest = level.biome === 'rainforest';
-    const isHotDesert = level.biome === 'hot_desert';
-    const isPhotoreal = canyonVariant !== null || isRainforest || isHotDesert;
-    const isSunset = canyonVariant === 'sunset';
-    const isDusk = canyonVariant === 'dusk';
-
-    // Indirect fill: Hot Desert uses low cool twilight indigo-blue sky fill for rich golden-hour shadow contrast!
-    if (isHotDesert) {
-      const hemi = new THREE.HemisphereLight(0x5674c4, 0x4c2e1c, 0.40);
-      this.lightsGroup.add(hemi);
+    if (factoryRes.status === 'fulfilled') {
+      factoryRes.value.scene.traverse((child) => {
+        if (!this.heroGantry && (child.name === 'SM_L09_FinishGantry_Hero' || child.name.startsWith('SM_L09_FinishGantry_Hero'))) {
+          this.heroGantry = child;
+        }
+      });
     } else {
-      const hemi = new THREE.HemisphereLight(
-        isRainforest ? 0x5c7a82 : isDusk ? 0x4c588e : isSunset ? 0x8c78b4 : isPhotoreal ? 0x6ea8dc : script.hemiSky.getHex(),
-        isRainforest ? 0x112520 : isDusk ? 0x161a2c : isSunset ? 0x2c202a : isPhotoreal ? 0x223846 : script.hemiGround.getHex(),
-        isRainforest ? 0.68 : isDusk ? 0.84 : isSunset ? 0.88 : isPhotoreal ? 0.92 : 0.92,
-      );
-      this.lightsGroup.add(hemi);
+      console.warn('l09_factory_kit.glb failed to load:', factoryRes.reason);
     }
+  }
 
-    // Tight high-res PCFSoftShadowMap — rich ~15° golden-hour sunset sun for Hot Desert!
-    const key = new THREE.DirectionalLight(
-      isHotDesert ? 0xffb466 : isRainforest ? 0xffe096 : isDusk ? 0xf27a44 : isSunset ? 0xff984c : isPhotoreal ? 0xffc878 : script.warmKeyColor.getHex(),
-      isHotDesert ? 6.15 : isRainforest ? 4.95 : isDusk ? 3.35 : isSunset ? 4.55 : isPhotoreal ? 4.35 : 3.25,
-    );
+  private styleGantryMaterials(root: THREE.Object3D, script: BiomeColorScript): void {
+    const clonedByUuid = new Map<string, THREE.MeshStandardMaterial>();
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+      if (obj.material instanceof THREE.MeshStandardMaterial) {
+        let cloned = clonedByUuid.get(obj.material.uuid);
+        if (!cloned) {
+          cloned = obj.material.clone();
+          applyArcaneRealism(cloned, script, {
+            rimStrength: 0.34,
+            rimPower: 3.0,
+            shadowTintStrength: 0.2,
+            brushTexture: this.brushTex,
+            brushStrength: 0.05,
+          });
+          clonedByUuid.set(obj.material.uuid, cloned);
+          this.levelDisposables.push(cloned);
+        }
+        obj.material = cloned;
+      }
+    });
+  }
+
+  private isPhotorealBiome(_level: LevelDefinition): boolean {
+    return true;
+  }
+
+  private disposeLights(): void {
+    this.bounceLight = null;
+    while (this.lightsGroup.children.length > 0) {
+      const child = this.lightsGroup.children[0];
+      this.lightsGroup.remove(child);
+      if (child instanceof THREE.Light) {
+        if (child instanceof THREE.DirectionalLight || child instanceof THREE.SpotLight) {
+          child.shadow.dispose();
+        }
+        child.dispose();
+      }
+    }
+  }
+
+  private setupLighting(_script: BiomeColorScript, level: LevelDefinition): void {
+    this.disposeLights();
+
+    const bp = BIOME_BACKDROPS[level.biome];
+    const hemi = new THREE.HemisphereLight(bp.hemiSkyHex, bp.hemiGroundHex, bp.hemiIntensity);
+    this.lightsGroup.add(hemi);
+
+    const key = new THREE.DirectionalLight(bp.keyHex, bp.keyIntensity);
     const qTier = this.engine.getQuality();
     const isMob = this.engine.isMobile;
     const useLean = this.engine.isLeanProfile();
     const highLights = !useLean && (qTier === 'high' || qTier === 'ultra');
-    if (isPhotoreal) {
-      const smSize = isMob
-        ? (qTier === 'ultra' || qTier === 'high' ? 1024 : 512)
-        : (qTier === 'ultra' ? 4096 : qTier === 'high' ? 2048 : 1024);
-      if (isRainforest) {
-        // Golden monsoon sunbreak streaming diagonally from upper-right!
-        key.position.set(56, 42, -20);
-      } else if (isHotDesert) {
-        // Low golden-hour sunset sun (~15° elevation) casting dramatic long violet-blue shadows!
-        key.position.set(-86, 23, 15);
-      } else {
-        key.position.set(isDusk ? -62 : isSunset ? -58 : -52, isDusk ? 13 : isSunset ? 17 : 24, -14);
-      }
-      key.shadow.mapSize.set(smSize, smSize);
-      key.shadow.radius = isRainforest ? 3.4 : isHotDesert ? 2.8 : 2.1;
-      // Fit shadow frustum tightly around spawn -> finish gantry for razor-crisp soft shadows
-      const leftPad = Math.min(-28, level.spawn.x - 10);
-      const rightPad = Math.max(36, level.finishX + 10);
-      key.shadow.camera.left = leftPad;
-      key.shadow.camera.right = rightPad;
-      key.shadow.camera.top = 18;
-      key.shadow.camera.bottom = -13;
-      key.shadow.camera.near = 10;
-      key.shadow.camera.far = isHotDesert ? 155 : 135;
-      key.shadow.bias = isHotDesert ? -0.00042 : -0.00022;
-      key.shadow.normalBias = isHotDesert ? 0.032 : 0.016;
-    } else {
-      key.position.set(-28, 34, 24);
-      key.shadow.mapSize.set(2048, 2048);
-      key.shadow.radius = 2.6;
-      key.shadow.camera.left = -40;
-      key.shadow.camera.right = 44;
-      key.shadow.camera.top = 26;
-      key.shadow.camera.bottom = -16;
-      key.shadow.camera.near = 6;
-      key.shadow.camera.far = 115;
-      key.shadow.bias = -0.0004;
-      key.shadow.normalBias = 0.025;
+    const smSize = isMob
+      ? (qTier === 'ultra' || qTier === 'high' ? 1024 : 512)
+      : (qTier === 'ultra' ? 2048 : qTier === 'high' ? 2048 : 1024);
+
+    key.position.set(bp.sunDir[0] * 86, Math.max(22, bp.sunDir[1] * 68), bp.sunDir[2] * 32);
+    key.shadow.mapSize.set(smSize, smSize);
+    // Crisp sunlit penumbra on arid/alpine/coastal biomes; diffused wide soft shadows on overcast taiga/wetland
+    key.shadow.radius =
+      level.biome === 'taiga' || level.biome === 'wetland'
+        ? 4.2
+        : level.biome === 'rainforest'
+          ? 2.8
+          : 1.8;
+    const leftPad = Math.min(-26, level.spawn.x - 9);
+    const rightPad = Math.max(32, level.finishX + 8);
+    let minShadowY = Math.min(level.spawn.y - 4, level.finishY - 3);
+    let maxShadowY = Math.max(level.spawn.y + 8, level.finishY + 10);
+    for (const d of level.decks) {
+      minShadowY = Math.min(minShadowY, d.y1 - 4, d.y2 - 4);
+      maxShadowY = Math.max(maxShadowY, d.y1 + 8, d.y2 + 8);
     }
+    key.shadow.camera.left = leftPad;
+    key.shadow.camera.right = rightPad;
+    key.shadow.camera.top = maxShadowY + 6;
+    key.shadow.camera.bottom = minShadowY - 6;
+    key.shadow.camera.near = 12;
+    key.shadow.camera.far = 148;
+    key.shadow.bias = -0.00025;
+    key.shadow.normalBias = 0.020;
     key.castShadow = true;
     this.lightsGroup.add(key);
 
-    // Extra directional fill lights skipped on Hot Desert so single low-angle sun + HDRI IBL drive photoreal contrast!
-    if (!isHotDesert) {
-      const kicker = new THREE.DirectionalLight(
-        isRainforest ? 0x6ea6b5 : isDusk ? 0x5a7ac2 : isSunset ? 0x7ea0d8 : isPhotoreal ? 0xaad0f0 : script.rimColorSecondary.getHex(),
-        isRainforest ? 0.68 : isDusk ? 1.15 : isSunset ? 0.95 : isPhotoreal ? 0.85 : 1.35,
-      );
-      kicker.position.set(isRainforest ? -28 : 26, 20, 26);
-      this.lightsGroup.add(kicker);
+    // Physically grounded sky-kicker, terrain bounce & front ambient sky-wrap (eliminates pitch-black front piers!)
+    const isArid = level.biome === 'hot_desert' || level.biome === 'savanna';
+    const isGlacial = level.biome === 'alpine';
+    const isLagoon = level.biome === 'mangrove';
+    const kicker = new THREE.DirectionalLight(bp.hemiSkyHex, isArid ? 0.85 : isGlacial ? 0.92 : 0.72);
+    kicker.position.set(-bp.sunDir[0] * 36, 20, 28);
+    this.lightsGroup.add(kicker);
+
+    const bounce = new THREE.DirectionalLight(
+      bp.iblBounceHex,
+      isLagoon ? 1.15 : isArid ? 1.25 : isGlacial ? 0.98 : 0.86,
+    );
+    bounce.position.set(isArid ? -6 : 8, -14, 22);
+    this.bounceLight = bounce;
+    this.lightsGroup.add(bounce);
+
+    const frontFillHex = isArid ? 0xf5dec0 : isGlacial ? 0xdcebf8 : isLagoon ? 0xd0efec : 0xdde6e4;
+    const frontFill = new THREE.DirectionalLight(frontFillHex, isArid ? 1.05 : isGlacial ? 0.90 : 0.82);
+    frontFill.position.set(-bp.sunDir[0] * 14, 11, 34);
+    this.lightsGroup.add(frontFill);
+
+    if (highLights) {
+      for (const a of level.anchors) {
+        const anchorGlow = new THREE.PointLight(0x28e6ff, 14, 10.5, 2.0);
+        anchorGlow.position.set(a.x, a.y + 0.45, 0.8);
+        this.lightsGroup.add(anchorGlow);
+      }
+      for (const bz of [-2.22, 2.22]) {
+        const bGlow = new THREE.PointLight(0xff3c28, 14, 12, 1.8);
+        bGlow.position.set(level.finishX, level.finishY + 5.8, bz);
+        this.lightsGroup.add(bGlow);
+      }
+      const headSpill = new THREE.PointLight(0xffdfa2, 9, 9, 2.0);
+      headSpill.position.set(level.spawn.x + 3.4, level.spawn.y - 0.55, 0);
+      this.lightsGroup.add(headSpill);
     }
 
-    if (isPhotoreal) {
-      if (!isHotDesert) {
-        // 1. Real warm/emerald water-bounce UP-FILL lighting deck underside soffits & H-beam web channels!
-        const waterBounce = new THREE.DirectionalLight(
-          isRainforest ? 0x389c8a : isDusk ? 0xd96e3c : isSunset ? 0xff9244 : 0xffbe6b,
-          isRainforest ? 0.84 : isDusk ? 0.72 : isSunset ? 0.96 : 0.88,
-        );
-        waterBounce.position.set(isRainforest ? 8 : -18, -14, 16);
-        this.lightsGroup.add(waterBounce);
-
-        // 2. Gentle front key-fill for camera-facing pier rivets, crates, abutments & car clearcoat
-        const frontFill = new THREE.DirectionalLight(
-          isRainforest ? 0xc2deda : isDusk ? 0x9aaad0 : isSunset ? 0xffcca0 : 0xffe0bc,
-          isRainforest ? 0.60 : isDusk ? 0.62 : isSunset ? 0.72 : 0.74,
-        );
-        frontFill.position.set(isRainforest ? 14 : -12, 10, 32);
-        this.lightsGroup.add(frontFill);
-      }
-
-      // 3. Localized practical cyan glow right at EVERY launch/bridge anchor (high/ultra only; saves mobile fragment cost)
-      if (highLights) {
-        for (const a of level.anchors) {
-          const anchorGlow = new THREE.PointLight(0x28e6ff, isDusk ? 18 : 14, 10.5, 2.0);
-          anchorGlow.position.set(a.x, a.y + 0.45, 0.8);
-          this.lightsGroup.add(anchorGlow);
+    if (!useLean) {
+      for (const p of level.props) {
+        if (p.kind === 'ring') {
+          const ringPt = new THREE.PointLight(0xff7b29, 26, 18, 1.6);
+          ringPt.position.set(p.x, p.y, p.z ?? 0);
+          this.lightsGroup.add(ringPt);
         }
       }
-
-      // 4. Local fiery warm glow around Stunt Rings & cool cyan glow over Boost Pads (non-lean desktop only)
-      if (!useLean) {
-        for (const p of level.props) {
-          if (p.kind === 'ring') {
-            const ringPt = new THREE.PointLight(0xff7b29, isDusk ? 46 : 26, 18, 1.6);
-            ringPt.position.set(p.x, p.y, p.z ?? 0);
-            this.lightsGroup.add(ringPt);
-          }
-        }
-        for (const d of level.decks) {
-          if (d.isBoostPad) {
-            const bp = new THREE.PointLight(0x22e8ff, isDusk ? 30 : 18, 14, 1.7);
-            bp.position.set((d.x1 + d.x2) * 0.5, (d.y1 + d.y2) * 0.5 + 1.2, 0);
-            this.lightsGroup.add(bp);
-          }
+      for (const d of level.decks) {
+        if (d.isBoostPad) {
+          const bpPt = new THREE.PointLight(0x22e8ff, 18, 14, 1.7);
+          bpPt.position.set((d.x1 + d.x2) * 0.5, (d.y1 + d.y2) * 0.5 + 1.2, 0);
+          this.lightsGroup.add(bpPt);
         }
       }
-
-      // 5. Twin crimson beacon practical lights & headlight spill (high/ultra tiers)
-      if (highLights) {
-        for (const bz of [-2.9, 2.9]) {
-          const bGlow = new THREE.PointLight(0xff3c28, isDusk ? 24 : 16, 13, 1.8);
-          bGlow.position.set(level.finishX, level.finishY + 7.4, bz);
-          this.lightsGroup.add(bGlow);
-        }
-
-        // 6. Subtle warm headlight spill ahead of the parked hero car on the wet launch deck!
-        const headSpill = new THREE.PointLight(0xffdfa2, isDusk ? 18 : 9, isDusk ? 13 : 9, 2.0);
-        headSpill.position.set(level.spawn.x + 3.4, level.spawn.y - 0.55, 0);
-        this.lightsGroup.add(headSpill);
-      }
-    }
-
-    if (level.biome === 'industrial') {
-      // Sodium-vapor warm practical pools along factory front + gantry glow
-      for (const lx of [-18, -4, 14, 24]) {
-        const pt = new THREE.PointLight(0xffa64d, 38, 28, 1.5);
-        pt.position.set(lx, 6.2, -9.5);
-        this.lightsGroup.add(pt);
-      }
-      // Subtle chemtech cyan glow near the silo gauge
-      const cyanPt = new THREE.PointLight(0x36e6e8, 32, 22, 1.6);
-      cyanPt.position.set(2.5, 4.5, -10.5);
-      this.lightsGroup.add(cyanPt);
-
-      // Finish gantry crimson beacon wash
-      const redPt = new THREE.PointLight(0xff4a3a, 24, 16, 1.6);
-      redPt.position.set(level.finishX, level.finishY + 7.2, 0.5);
-      this.lightsGroup.add(redPt);
     }
   }
 
@@ -366,13 +329,15 @@ export class GameLoop {
     this.buildHintArc(level);
     this.props.load(level.props, script, this.brushTex);
     this.drawController.setLevel(level);
-    // Rest tires cleanly flush on deck (plus extra vertical lift for Monster Truck / Tractor!)
-    this.vehicle.setBiomeWeathering(level.biome === 'hot_desert' ? 'desert' : 'rainforest');
+    // Rest tires cleanly flush on deck (plus biome-matched weathering across all 8 environments!)
+    this.vehicle.setBiomeWeathering(level.biome);
     const spawnY = level.spawn.y - 1.24 + this.vehicle.getBodyOffsetY();
     this.vehicle.reset(level.spawn.x, spawnY, level.launchSpeedMps);
     this.cameraRig.setLevel(level);
+    this.cycloramaWorld?.syncCamera(this.engine.camera);
     this.setPhase('draw');
     this.startEntryIfEligible(level, spawnY);
+    this.cycloramaWorld?.syncCamera(this.engine.camera);
     this.engine.notifyLevelLoaded();
     this.shadowDirty = true;
     this.bus.emit('levelChange', level.id);
@@ -383,119 +348,49 @@ export class GameLoop {
     this.shadowDirty = true;
   }
 
-  private buildSkyAndWater(level: LevelDefinition, script: BiomeColorScript): void {
-    if (level.biome === 'hot_desert') {
-      // Environment 02 — Hyper-real Hot Desert canyon grounded directly onto exact deck anchors!
-      const launchDeck = level.decks.find((d) => d.id === 'launch') ?? level.decks[0];
-      const landingDeck =
-        level.decks.find((d) => d.id === 'landing' || d.id === 'trestle') ?? level.decks[level.decks.length - 1];
-      const hasSolidLanding =
-        landingDeck !== launchDeck &&
-        Math.abs(landingDeck.y2 - landingDeck.y1) < 0.05 &&
-        landingDeck.id === 'landing';
-      const desertAnchors: DesertDeckAnchors = {
-        launchX1: launchDeck.x1,
-        launchX2: launchDeck.x2,
-        launchY: launchDeck.y1,
-        landingX1: landingDeck.x1,
-        landingX2: landingDeck.x2,
-        landingY: landingDeck.y2,
-        hasSolidLanding,
-      };
-      const useLean = this.engine.isLeanProfile();
-      this.desertWorld = buildDesertWorld(this.envGroup, this.loader, level.groundY, desertAnchors, useLean);
-      this.skyDome = createDesertSkyDome(this.desertWorld.sunDir, useLean);
-      this.envGroup.add(this.skyDome.mesh);
-      this.engine.scene.fog = new THREE.FogExp2(0xc88d6e, 0.00145);
-      this.engine.renderer.toneMappingExposure = 1.02;
-      this.engine.bloomPass.strength = 0.22;
-      this.engine.bloomPass.threshold = 1.06;
-      this.engine.bloomPass.radius = 0.62;
-      return;
-    }
-
-    if (level.biome === 'rainforest') {
-      // Environment 01 — Photorealistic Tropical Rainforest with grounded deck embankments!
-      const launchDeck = level.decks.find((d) => d.id === 'launch') ?? level.decks[0];
-      const landingDeck =
-        level.decks.find((d) => d.id === 'landing' || d.id === 'trestle') ?? level.decks[level.decks.length - 1];
-      const deckAnchors: RainforestDeckAnchors = {
-        launchX1: launchDeck.x1,
-        launchX2: launchDeck.x2,
-        launchY: launchDeck.y1,
-        landingX1: landingDeck.x1,
-        landingX2: landingDeck.x2,
-        landingY: landingDeck.y2,
-        launchSurface: launchDeck.surface,
-        landingSurface: landingDeck.surface,
-      };
-      const useLean = this.engine.isLeanProfile();
-      this.rainforestWorld = buildRainforestWorld(this.envGroup, this.loader, level.groundY, deckAnchors, useLean);
-      this.mirrorGuard.skipObjects = this.rainforestWorld.reflectionSkipObjects;
-      this.mirrorGuard.puddleSkipObjects = this.rainforestWorld.puddleSkipObjects;
-      this.rainforestWorld.setMirrorPassGuard(this.mirrorGuard);
-      this.skyDome = createRainforestSkyDome(this.rainforestWorld.sunDir, useLean);
-      this.envGroup.add(this.skyDome.mesh);
-      this.engine.scene.fog = new THREE.FogExp2(0x4b5f5e, 0.0044);
-      this.engine.renderer.toneMappingExposure = 1.04;
-      this.engine.bloomPass.strength = 0.28;
-      this.engine.bloomPass.threshold = 0.96;
-      return;
-    }
-
-    const canyonVariant = this.getCanyonVariant(level);
-    if (canyonVariant !== null) {
-      // Flagship Photorealistic Alpine Lake Canyon across Day (L01–L04), Sunset (L05–L08) & Dusk (L17–L20)!
-      this.photorealCanyon = buildPhotorealCanyon(this.envGroup, this.loader, level.groundY, canyonVariant);
-      this.skyDome = createPhotorealSkyDome(this.photorealCanyon.sunDir, canyonVariant);
-      this.envGroup.add(this.skyDome.mesh);
-      if (canyonVariant === 'day') {
-        this.engine.scene.fog = new THREE.FogExp2(0x9ea8b2, 0.0020);
-        this.engine.renderer.toneMappingExposure = 0.98;
-        this.engine.bloomPass.strength = 0.16;
-        this.engine.bloomPass.threshold = 1.2;
-      } else if (canyonVariant === 'sunset') {
-        this.engine.scene.fog = new THREE.FogExp2(0x9a7c82, 0.0022);
-        this.engine.renderer.toneMappingExposure = 1.0;
-        this.engine.bloomPass.strength = 0.19;
-        this.engine.bloomPass.threshold = 1.12;
-      } else {
-        this.engine.scene.fog = new THREE.FogExp2(0x282b42, 0.0025);
-        this.engine.renderer.toneMappingExposure = 1.04;
-        this.engine.bloomPass.strength = 0.24;
-        this.engine.bloomPass.threshold = 1.02;
-      }
-      this.balloons = this.photorealCanyon.balloons;
-      return;
-    }
-
-    this.skyDome = createArcaneSkyDome(script);
-    this.envGroup.add(this.skyDome.mesh);
-
-    const isCanyon = level.biome.startsWith('canyon');
-    const isFrozen = level.biome === 'frozen';
-    const puddleMask = !isCanyon && !isFrozen
-      ? this.loader.loadTexture('./assets/textures/l09/T_L09_Yard_PuddleMask.png', false, 1)
-      : null;
-
-    this.waterFloor = createArcaneWater({
-      width: 320,
-      depth: 220,
-      mode: isFrozen ? 'ice' : isCanyon ? 'river' : 'puddles',
-      baseColor: isFrozen ? 0x62a8cc : isCanyon ? 0x1e6b78 : 0x2c383e,
-      shallowColor: isFrozen ? 0xaedcf0 : isCanyon ? 0x3596a3 : 0x3e4b52,
-      reflectionTint: isFrozen ? 0xc2ddef : isCanyon ? 0xc99a82 : 0x455f67,
-      warmHighlight: isFrozen ? 0xfff0d4 : isCanyon ? 0xffcc88 : 0xffaa52,
-      puddleMask,
-    });
-    this.waterFloor.mesh.position.set(2, level.groundY, -28);
-    this.envGroup.add(this.waterFloor.mesh);
+  private buildSkyAndWater(level: LevelDefinition, _script: BiomeColorScript): void {
+    const launchDeck = level.decks.find((d) => d.id === 'launch') ?? level.decks[0];
+    const landingDeck =
+      level.decks.find((d) => d.id === 'landing' || d.id === 'trestle') ?? level.decks[level.decks.length - 1];
+    const anchors: BackdropDeckAnchors = {
+      launchX1: launchDeck.x1,
+      launchX2: launchDeck.x2,
+      launchY: launchDeck.y1,
+      landingX1: landingDeck.x1,
+      landingX2: landingDeck.x2,
+      landingY: landingDeck.y2,
+      launchWidth: launchDeck.width ?? 4.7,
+      landingWidth: landingDeck.width ?? 4.7,
+      deckThickness: launchDeck.thickness ?? 0.98,
+      launchSurface: launchDeck.surface,
+      landingSurface: landingDeck.surface,
+      centerX: (launchDeck.x2 + landingDeck.x1) * 0.5 - 1.5,
+    };
+    const bp = BIOME_BACKDROPS[level.biome];
+    this.cycloramaWorld = buildCycloramaBackdropWorld(
+      level.biome,
+      this.envGroup,
+      this.loader,
+      level.groundY,
+      anchors,
+      this.engine.isLeanProfile(),
+      this.engine.getToneMappingState(),
+      this.getWeatherQualityScale(),
+    );
+    this.engine.scene.fog = new THREE.FogExp2(bp.fogHex, bp.fogDensity);
+    this.engine.renderer.toneMappingExposure = bp.exposure;
+    this.engine.bloomPass.strength = bp.bloomStrength;
+    this.engine.bloomPass.threshold = bp.bloomThreshold;
+    this.cycloramaWorld.setToneMappingState(this.engine.getToneMappingState().isNeutral, bp.exposure);
   }
 
   private buildStaticDecks(level: LevelDefinition, script: BiomeColorScript): void {
     const isPhotoreal = this.isPhotorealBiome(level);
-    const isRainforest = level.biome === 'rainforest';
-    const isHotDesert = level.biome === 'hot_desert';
+    const isBackdropRF = true;
+    const isRainforest = level.biome === 'rainforest' || level.biome === 'wetland' || level.biome === 'mangrove' || level.biome === 'taiga';
+    const isAlpine = level.biome === 'alpine';
+    const isVolcanic = level.biome === 'volcanic';
+    const isHotDesert = level.biome === 'hot_desert' || level.biome === 'savanna';
     const steelTex = this.loader.loadTexture(
       isHotDesert
         ? './assets/textures/desert/T_RustedSteel_Albedo.png'
@@ -542,21 +437,26 @@ export class GameLoop {
       false,
       1,
     );
-    const qTier = this.engine.getQuality();
-    const enablePuddleReflections = isRainforest && !this.engine.isLeanProfile() && (qTier === 'high' || qTier === 'ultra');
-    const wetWoodMaps = isRainforest ? createWetPlankMaps(512) : null;
+    const wetWoodMaps = isRainforest ? createWetPlankMaps(256) : null;
     const wetConcRough = isRainforest ? createWetConcreteRoughnessMap(256) : null;
-    if (wetWoodMaps) this.levelDisposables.push(wetWoodMaps.map, wetWoodMaps.normalMap, wetWoodMaps.roughnessMap);
-    if (wetConcRough) this.levelDisposables.push(wetConcRough);
+    // Cached globally in DeckSurfaceMaps — never dispose per level switch!
 
+    const steelOrm = this.loader.loadORM(
+      isHotDesert ? './assets/textures/desert/T_RustedSteel_ORM.webp' : './assets/textures/hyper/T_RustSteel_ORM.webp',
+      1,
+    );
     const steelMatRaw = new THREE.MeshStandardMaterial({
-      color: isPhotoreal ? 0x9b8068 : 0x5c6870,
+      color: isPhotoreal ? 0xa68c74 : 0x5c6870,
       map: steelTex,
       normalMap: steelNorm,
       normalScale: new THREE.Vector2(1.75, 1.75),
-      roughness: isPhotoreal ? 0.62 : 0.44,
-      metalness: isPhotoreal ? 0.42 : 0.78,
-      envMapIntensity: isPhotoreal ? 1.35 : 1.0,
+      aoMap: steelOrm,
+      aoMapIntensity: 0.65,
+      roughnessMap: steelOrm,
+      metalnessMap: steelOrm,
+      roughness: 1.0,
+      metalness: isPhotoreal ? 0.92 : 0.95,
+      envMapIntensity: isPhotoreal ? 1.42 : 1.0,
     });
     // #1 Realistic weathered rust drips, edge scratches & grime darkening inside joints!
     if (isPhotoreal) {
@@ -589,15 +489,28 @@ float stNoise(vec2 p) {
   diffuseColor.rgb = mix(diffuseColor.rgb, rustCol, rustMask * 0.46);
   diffuseColor.rgb *= (0.9 + 0.18 * wear);
   ${isRainforest ? `
-  // Lush rainforest moss creeping onto damp steel piers & underside girders!
+  // Lush rainforest/taiga moss creeping onto damp steel piers & underside girders!
   float mossM = smoothstep(0.32, 0.85, stNoise(vec2(vStWp.x * 2.4 + vStWp.z * 1.9, vStWp.y * 1.3)));
   float mossH = smoothstep(-2.0, 2.2, vStWp.y) * smoothstep(0.15, 0.85, vStWn.y + 0.35);
-  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.14, 0.30, 0.11), mossM * mossH * 0.56);` : ''}
-  // Subtle damp dark algae grime rising from lake waterline
+  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.14, 0.30, 0.11), mossM * mossH * 0.56);` : isAlpine ? `
+  // Crisp alpine frost & wind-packed snow dusting on upper girder faces!
+  float frostM = smoothstep(0.38, 0.82, stNoise(vec2(vStWp.x * 2.2, vStWp.z * 2.6 + vStWp.y * 1.1)));
+  float frostH = smoothstep(0.32, 0.88, vStWn.y);
+  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.90, 0.95), frostM * frostH * 0.55);` : isHotDesert ? `
+  // Dry windblown ochre silt dusting horizontal ledges & lower steel flanges
+  float siltM = smoothstep(0.34, 0.84, stNoise(vec2(vStWp.x * 2.1 + vStWp.z * 1.7, vStWp.y * 0.9)));
+  float siltH = smoothstep(0.25, 0.85, vStWn.y + 0.25);
+  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.68, 0.51, 0.33), siltM * siltH * 0.44);` : isVolcanic ? `
+  // Scorched ash & heat-darkened soot coating exposed steel girders
+  float sootM = smoothstep(0.30, 0.80, stNoise(vec2(vStWp.x * 2.4, vStWp.y * 1.4)));
+  diffuseColor.rgb *= (1.0 - sootM * 0.42);` : ''}
+  ${isRainforest ? `
+  // Damp dark waterline algae grime ONLY on wet water-fed biomes (never hot_desert/savanna/alpine!)
   float wet = 1.0 - smoothstep(-10.2, -5.8, vStWp.y);
-  diffuseColor.rgb *= (1.0 - wet * 0.32);
+  diffuseColor.rgb *= (1.0 - wet * 0.32);` : ''}
 }`);
       };
+      steelMatRaw.customProgramCacheKey = () => `deck_steel_rust_${level.biome}_v2`;
     }
     const steelMat = isPhotoreal
       ? steelMatRaw
@@ -626,7 +539,7 @@ float stNoise(vec2 p) {
           opacity: 0.42,
           side: THREE.DoubleSide,
         });
-    if (softFoamTex) this.levelDisposables.push(softFoamTex);
+    // softFoamTex is cached globally in DeckSurfaceMaps — do not dispose per level!
 
     const hazardMatRaw = new THREE.MeshStandardMaterial({
       color: 0xf0b83a,
@@ -661,8 +574,8 @@ float stNoise(vec2 p) {
       ? new THREE.MeshBasicMaterial({ map: sharedPierAoTex, transparent: true, opacity: 0.78, depthWrite: false })
       : null;
     const sharedPierAoGeo = sharedPierAoTex ? new THREE.PlaneGeometry(3.8, 3.8) : null;
-    if (sharedPierAoTex && sharedPierAoMat && sharedPierAoGeo) {
-      this.levelDisposables.push(sharedPierAoTex, sharedPierAoMat, sharedPierAoGeo);
+    if (sharedPierAoMat && sharedPierAoGeo) {
+      this.levelDisposables.push(sharedPierAoMat, sharedPierAoGeo);
     }
     this.levelDisposables.push(
       steelMat, footingMat, foamMat, hazardMat, boltMat, laneMat, soffitAOMat, wetSkirtMat,
@@ -690,9 +603,6 @@ float stNoise(vec2 p) {
         // Sculpted tapered basalt sea-stack / jungle spire island (L02 — Vine Spire & High Arc!)
         const rockTex = this.loader.loadTexture('./assets/textures/hyper/T_MountainRock_Hyper_Albedo.png', true, 1);
         const rockNorm = this.loader.loadTexture('./assets/textures/hyper/T_MountainRock_Hyper_Normal.png', false, 1);
-        const grassAlpha = this.loader.loadTexture('./assets/textures/hyper/T_CliffGrass_Alpha.png', false, 1);
-        grassAlpha.wrapS = THREE.ClampToEdgeWrapping;
-        grassAlpha.wrapT = THREE.ClampToEdgeWrapping;
 
         const gY = d.groundY ?? level.groundY;
         const mGeo = new THREE.CylinderGeometry(len * 0.56, len * 1.18, thick, 24, 24, false);
@@ -759,6 +669,7 @@ float mnNoise(vec2 p) {
   diffuseColor.rgb *= (1.0 - wet * 0.52);
 }`);
         };
+        monoMat.customProgramCacheKey = () => `spire_monolith_${isRainforest ? 'rf' : 'dry'}_v1`;
         const monoMesh = new THREE.Mesh(mGeo, monoMat);
         monoMesh.position.set(mx, my, 0);
         monoMesh.castShadow = true;
@@ -778,7 +689,8 @@ float mnNoise(vec2 p) {
         warnTex.wrapS = THREE.RepeatWrapping;
         warnTex.wrapT = THREE.RepeatWrapping;
         warnTex.repeat.set(1.3, 0.28);
-        if (warnTex.image && (warnTex.image as HTMLImageElement).width > 0) warnTex.needsUpdate = true;
+        const wImg = warnTex.image as HTMLImageElement | undefined;
+        if (wImg && wImg.complete && wImg.naturalWidth > 0) warnTex.needsUpdate = true;
         const warnMat = hazardMat.clone();
         warnMat.map = warnTex;
         const warnBar = new THREE.Mesh(warnGeo, warnMat);
@@ -800,39 +712,6 @@ float mnNoise(vec2 p) {
           this.staticGroup.add(b);
         }
 
-        // Soft organic feathered water foam around the rocky talus base!
-        const mFoamGeo = new THREE.PlaneGeometry(len * 4.4, width * 2.8);
-        const mFoam = new THREE.Mesh(mFoamGeo, foamMat);
-        mFoam.rotation.x = -Math.PI / 2;
-        mFoam.position.set(mx, gY + 0.06, 0);
-        this.staticGroup.add(mFoam);
-        this.foamRings.push({ mesh: mFoam, phase: mx * 0.5 });
-        this.levelDisposables.push(mFoamGeo);
-
-        // Wild cliff grass & lush overhanging vines draping naturally off spire shoulders
-        const tuftGeo = new THREE.PlaneGeometry(1.9, 1.3);
-        const tuftMat = new THREE.MeshStandardMaterial({
-          map: grassAlpha,
-          color: isRainforest ? 0x4b7430 : 0x76844b,
-          alphaTest: 0.35,
-          side: THREE.DoubleSide,
-          roughness: 0.82,
-        });
-        for (const [tx, ty, tz, rot] of [
-          [d.x1 - 0.15, d.y1 - 1.4, width * 0.48, 0.2],
-          [d.x2 + 0.15, d.y1 - 2.3, width * 0.48, -0.3],
-          [mx - 0.6, d.y1 - 5.2, width * 0.58, 0.12],
-          [mx + 1.2, d.y1 - 7.8, width * 0.66, -0.25],
-          [mx - 1.8, gY + 2.4, width * 0.72, 0.35],
-          [mx + 1.6, gY + 1.8, width * 0.74, -0.28],
-        ] as Array<[number, number, number, number]>) {
-          const tf = new THREE.Mesh(tuftGeo, tuftMat);
-          tf.position.set(tx, ty, tz);
-          tf.rotation.y = rot;
-          this.staticGroup.add(tf);
-        }
-        this.levelDisposables.push(tuftGeo, tuftMat);
-
         // Exact static physics collider aligned flush with original blueprint box
         const rb = this.physics.world.createRigidBody(
           this.physics.rapier.RigidBodyDesc.fixed()
@@ -852,7 +731,7 @@ float mnNoise(vec2 p) {
 
       // Grounded wet concrete/road/timber deck top (glossy puddle-like reflection on photoreal Canyon!)
       const useWetPlanks = isTimber && isRainforest && wetWoodMaps !== null;
-      const isDesertSolidCliff = isHotDesert && d.id === 'landing' && Math.abs(ang) < 0.02;
+      const isDesertSolidCliff = false;
       const deckTex = useWetPlanks
         ? wetWoodMaps!.map
         : this.loader.loadTexture(
@@ -903,11 +782,16 @@ float mnNoise(vec2 p) {
       const deckEmissive = isBoost
         ? this.loader.loadTexture('./assets/textures/pbr/T_BoostStrip_Emission.png', true, repX)
         : undefined;
+      const isDeckOrm = !useWetPlanks && !isBoost && !isIce && !isWetSteel && !isTimber && (isHotDesert || !(isRainforest && wetConcRough));
       const deckRoughMap = useWetPlanks
         ? wetWoodMaps!.roughnessMap
-        : isRainforest && !isBoost && !isIce && !isWetSteel && !isTimber && wetConcRough
-          ? wetConcRough
-          : undefined;
+        : !isBoost && !isIce && !isWetSteel && !isTimber && isHotDesert
+          ? this.loader.loadORM('./assets/textures/desert/T_ConcreteDeck_ORM.webp', repX)
+          : isRainforest && !isBoost && !isIce && !isWetSteel && !isTimber && wetConcRough
+            ? wetConcRough
+            : !isBoost && !isIce && !isWetSteel && !isTimber && isPhotoreal
+              ? this.loader.loadORM('./assets/textures/hyper/T_RoadDeck_Hyper_ORM.webp', repX)
+              : undefined;
       if (deckRoughMap && !useWetPlanks) {
         deckRoughMap.repeat.set(repX, 1);
       }
@@ -926,7 +810,7 @@ float mnNoise(vec2 p) {
                   : isHotDesert
                     ? 0xd8d0c4
                     : isTimber && isPhotoreal
-                      ? 0x9c7b5a
+                      ? (isAlpine ? 0x9fa3a6 : 0x9c7b5a)
                       : isPhotoreal
                         ? (isRainforest ? 0x868a88 : 0xb4afa8)
                         : 0x9b9da2,
@@ -934,6 +818,7 @@ float mnNoise(vec2 p) {
         normalMap: deckNorm,
         normalScale: new THREE.Vector2(isIce ? 1.15 : useWetPlanks ? 1.85 : isHotDesert ? 1.1 : 1.45, isIce ? 1.15 : useWetPlanks ? 1.85 : isHotDesert ? 1.1 : 1.45),
         ...(deckRoughMap ? { roughnessMap: deckRoughMap } : {}),
+        ...(deckRoughMap && isDeckOrm ? { aoMap: deckRoughMap, aoMapIntensity: 0.65 } : {}),
         ...(deckEmissive ? { emissiveMap: deckEmissive } : {}),
         emissive: isBoost ? new THREE.Color(0x22e8ff) : new THREE.Color(0x000000),
         emissiveIntensity: isBoost ? 1.65 : 0,
@@ -1009,33 +894,14 @@ float mnNoise(vec2 p) {
       this.staticGroup.add(mesh);
       this.levelDisposables.push(mesh.geometry, deckMat);
 
-      // Real-time planar wet puddle reflection overlay (staggered alternating frames + compact RT!)
-      if (enablePuddleReflections && Math.abs(ang) < 0.02 && !isBoost && !isIce && len >= 8) {
-        const puddle = createPlanarPuddleReflector({
-          width: len - 0.6,
-          depth: width - 0.5,
-          textureWidth: 256,
-          textureHeight: 128,
-          puddleStrength: isTimber ? 0.78 : 0.90,
-          puddleThreshold: isTimber ? 0.36 : 0.30,
-          isTimber,
-          updateEvery: 2,
-          updateOffset: this.puddleReflectors.length,
-          mirrorGuard: this.mirrorGuard,
-        });
-        puddle.mesh.position.set(mx, d.y1 + 0.016, 0);
-        puddle.mesh.name = `PlanarPuddle_${d.id}`;
-        this.envGroup.add(puddle.mesh);
-        this.puddleReflectors.push(puddle);
-      }
-
       // Painted hazard stripe apron on camera-facing lip (+Z) — skip on solid sandstone desert cliff plateau!
       const trimMat = hazardMat.clone();
       const trimTex = hazardTex.clone();
       trimTex.wrapS = THREE.RepeatWrapping;
       trimTex.wrapT = THREE.RepeatWrapping;
       trimTex.repeat.set(Math.max(1, Math.round(len / 1.8)), 0.35);
-      if (trimTex.image && (trimTex.image as HTMLImageElement).width > 0) trimTex.needsUpdate = true;
+      const tImg = trimTex.image as HTMLImageElement | undefined;
+      if (tImg && tImg.complete && tImg.naturalWidth > 0) trimTex.needsUpdate = true;
       trimMat.map = trimTex;
       if (!isDesertSolidCliff) {
         const trim = new THREE.Mesh(new THREE.BoxGeometry(len, 0.34, 0.14), trimMat);
@@ -1077,6 +943,7 @@ float mnNoise(vec2 p) {
       if (!isBoost && !isIce && !isTimber && !isDirt && len > 6) {
         const dashCount = Math.floor(len / 3.5);
         const dashGeo = new THREE.BoxGeometry(1.4, 0.025, 0.18);
+        this.levelDisposables.push(dashGeo);
         for (let di = 0; di < dashCount; di++) {
           const t = (di + 0.5) / dashCount;
           const dx = THREE.MathUtils.lerp(d.x1 + 1.0, d.x2 - 1.0, t);
@@ -1092,28 +959,34 @@ float mnNoise(vec2 p) {
       // Rear industrial safety guardrail (-Z edge — skip on solid desert cliff plateau!)
       if (d.id !== 'spike_pit' && d.id !== 'pit' && !isDesertSolidCliff) {
         const railY = (d.y1 + d.y2) * 0.5;
-        const railTop = new THREE.Mesh(new THREE.BoxGeometry(len, 0.09, 0.09), steelMat);
+        const railTopGeo = new THREE.BoxGeometry(len, 0.09, 0.09);
+        const railTop = new THREE.Mesh(railTopGeo, steelMat);
         railTop.position.set(mx, railY + (isPhotoreal ? 0.92 : 0.55), -width * 0.5 + 0.15);
         railTop.rotation.z = ang;
         this.staticGroup.add(railTop);
+        this.levelDisposables.push(railTopGeo);
         // Guardrail stanchion posts & horizontal pipes cast/receive crisp shadows!
         railTop.castShadow = true;
         railTop.receiveShadow = true;
         if (isPhotoreal) {
-          const railMid = new THREE.Mesh(new THREE.BoxGeometry(len, 0.06, 0.06), steelMat);
+          const railMidGeo = new THREE.BoxGeometry(len, 0.06, 0.06);
+          const railMid = new THREE.Mesh(railMidGeo, steelMat);
           railMid.position.set(mx, railY + 0.52, -width * 0.5 + 0.15);
           railMid.rotation.z = ang;
           railMid.castShadow = true;
           railMid.receiveShadow = true;
           this.staticGroup.add(railMid);
+          this.levelDisposables.push(railMidGeo);
         }
-        // Repeating steel guardrail posts
+        // Repeating steel guardrail posts (shared geometry!)
         const postCount = Math.max(2, Math.floor(len / 4.2));
+        const postGeo = new THREE.BoxGeometry(0.11, isPhotoreal ? 0.98 : 0.62, 0.11);
+        this.levelDisposables.push(postGeo);
         for (let pi = 0; pi <= postCount; pi++) {
           const t = pi / postCount;
           const px = THREE.MathUtils.lerp(d.x1 + 0.5, d.x2 - 0.5, t);
           const py = THREE.MathUtils.lerp(d.y1, d.y2, t);
-          const post = new THREE.Mesh(new THREE.BoxGeometry(0.11, isPhotoreal ? 0.98 : 0.62, 0.11), boltMat);
+          const post = new THREE.Mesh(postGeo, boltMat);
           post.position.set(px, py + (isPhotoreal ? 0.48 : 0.3), -width * 0.5 + 0.15);
           post.castShadow = true;
           post.receiveShadow = true;
@@ -1140,12 +1013,14 @@ float mnNoise(vec2 p) {
         }
         bolts.instanceMatrix.needsUpdate = true;
         this.staticGroup.add(bolts);
-        this.levelDisposables.push(boltGeo);
+        this.levelDisposables.push(boltGeo, bolts);
       }
 
-      // Grounded TRUE H-BEAM Steel Piers (skipped when resting directly on solid desert sandstone cliff!)
-      const gY = d.groundY ?? level.groundY;
+      // Grounded TRUE H-BEAM Steel Piers extending deeply below viewport (-44m) so portrait mobile
+      // (390x844) and ultrawide views NEVER expose floating truncated pier bottoms or base plates!
+      const gY = isBackdropRF ? Math.min(d.groundY ?? level.groundY, -44.0) : (d.groundY ?? level.groundY);
       const pierCount = isDesertSolidCliff ? 0 : Math.max(2, Math.floor(len / 8.5) + 1);
+      const soffitPositions: Array<[number, number]> = [];
       for (let i = 0; i < pierCount; i++) {
         const t = i / (pierCount - 1);
         const px = THREE.MathUtils.lerp(d.x1 + 1.2, d.x2 - 1.2, t);
@@ -1154,14 +1029,17 @@ float mnNoise(vec2 p) {
 
         if (isPhotoreal) {
           // Transverse steel cross-tie + diagonal X-bracing connecting front & rear pier columns!
-          const tie = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.28, width * 0.84), steelMat);
+          const tieGeo = new THREE.BoxGeometry(0.26, 0.28, width * 0.84);
+          const tie = new THREE.Mesh(tieGeo, steelMat);
           tie.position.set(px, topY - 1.35, 0);
           tie.castShadow = true;
           tie.receiveShadow = true;
           this.staticGroup.add(tie);
-          const lowTie = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.24, width * 0.84), steelMat);
+          const lowTieGeo = new THREE.BoxGeometry(0.24, 0.24, width * 0.84);
+          const lowTie = new THREE.Mesh(lowTieGeo, steelMat);
           lowTie.position.set(px, gY + Math.min(2.6, h * 0.28), 0);
           this.staticGroup.add(lowTie);
+          this.levelDisposables.push(tieGeo, lowTieGeo);
           if (h > 4.5) {
             const diagLen = Math.hypot(width * 0.82, h * 0.56);
             const diagAng = Math.atan2(h * 0.56, width * 0.82);
@@ -1175,29 +1053,26 @@ float mnNoise(vec2 p) {
             this.staticGroup.add(dA, dB);
             this.levelDisposables.push(dGeo);
           }
-          // Soffit AO crease shadow strip right where deck overhang shades the upper piers!
-          const soffitAO = new THREE.Mesh(
-            new THREE.BoxGeometry(1.18, 0.55, width * 0.92),
-            soffitAOMat,
-          );
-          soffitAO.position.set(px, topY - 0.24, 0);
-          this.staticGroup.add(soffitAO);
+          soffitPositions.push([px, topY - 0.24]);
         }
 
         for (const zSide of [-width * 0.42, width * 0.42]) {
           if (isPhotoreal) {
             // Authentic 3-part H-Beam column (outer flange + recessed web + inner flange)
-            const web = new THREE.Mesh(new THREE.BoxGeometry(0.18, h, 0.72), steelMat);
+            const webGeo = new THREE.BoxGeometry(0.18, h, 0.72);
+            const web = new THREE.Mesh(webGeo, steelMat);
             web.position.set(px, gY + h * 0.5, zSide);
             web.castShadow = true;
             web.receiveShadow = true;
-            const flL = new THREE.Mesh(new THREE.BoxGeometry(0.84, h, 0.14), steelMat);
+            const flangeColGeo = new THREE.BoxGeometry(0.84, h, 0.14);
+            const flL = new THREE.Mesh(flangeColGeo, steelMat);
             flL.position.set(px, gY + h * 0.5, zSide - 0.34);
             flL.castShadow = true;
-            const flR = new THREE.Mesh(new THREE.BoxGeometry(0.84, h, 0.14), steelMat);
+            const flR = new THREE.Mesh(flangeColGeo, steelMat);
             flR.position.set(px, gY + h * 0.5, zSide + 0.34);
             flR.castShadow = true;
             this.staticGroup.add(web, flL, flR);
+            this.levelDisposables.push(webGeo, flangeColGeo);
 
             // Riveted steel gusset cap + base plate with 4 corner anchor bolts
             const capPlate = new THREE.Mesh(capPlateGeo, boltMat);
@@ -1211,11 +1086,13 @@ float mnNoise(vec2 p) {
               this.staticGroup.add(ab);
             }
           } else {
-            const pier = new THREE.Mesh(new THREE.BoxGeometry(0.84, h, 0.84), steelMat);
+            const pierGeo = new THREE.BoxGeometry(0.84, h, 0.84);
+            const pier = new THREE.Mesh(pierGeo, steelMat);
             pier.position.set(px, gY + h * 0.5, zSide);
             pier.castShadow = true;
             pier.receiveShadow = true;
             this.staticGroup.add(pier);
+            this.levelDisposables.push(pierGeo);
           }
 
           // Diagonal gusset brace near top of pier (authentic steel truss silhouette!)
@@ -1227,37 +1104,16 @@ float mnNoise(vec2 p) {
           this.staticGroup.add(brace);
 
           // Weathered concrete footing block + darker wet waterline staining collar + chamfered cap!
-          const foot = new THREE.Mesh(footGeo, isPhotoreal ? footingMat : hazardMat);
-          foot.position.set(px, gY + 0.36, zSide);
-          foot.castShadow = true;
-          foot.receiveShadow = true;
-          this.staticGroup.add(foot);
+          if (!isBackdropRF) {
+            const foot = new THREE.Mesh(footGeo, isPhotoreal ? footingMat : hazardMat);
+            foot.position.set(px, gY + 0.36, zSide);
+            foot.castShadow = true;
+            foot.receiveShadow = true;
+            this.staticGroup.add(foot);
+          }
 
-          if (isPhotoreal && !isHotDesert) {
-            // Sloped battered concrete pedestal + damp algae waterline skirt + boulders + soft ripple foam (water biomes only!)
-            const wetSkirt = new THREE.Mesh(wetSkirtGeo, wetSkirtMat);
-            wetSkirt.position.set(px, gY + 0.16, zSide);
-            this.staticGroup.add(wetSkirt);
-
-            const cap = new THREE.Mesh(footCapGeo, footingMat);
-            cap.position.set(px, gY + 1.02, zSide);
-            cap.receiveShadow = true;
-            this.staticGroup.add(cap);
-
-            // Wet mossy river boulders clustering organically around submerged pier bases
-            for (const [ox, oz, sc] of [[-0.95, 0.65, 0.85], [0.85, 0.72, 0.72], [0.15, -1.05, 0.78]]) {
-              const rb = new THREE.Mesh(pierBoulderGeo, wetSkirtMat);
-              rb.position.set(px + ox, gY + 0.12 * sc, zSide + oz);
-              rb.scale.set(sc * 1.25, sc * 0.65, sc);
-              rb.rotation.set(ox, oz * 2, 0.3);
-              this.staticGroup.add(rb);
-            }
-
-            const foam = new THREE.Mesh(sharedFoamGeo, foamMat);
-            foam.rotation.x = -Math.PI / 2;
-            foam.position.set(px, gY + 0.05, zSide);
-            this.staticGroup.add(foam);
-            this.foamRings.push({ mesh: foam, phase: px * 0.7 + zSide });
+          if (isPhotoreal && !isHotDesert && !isBackdropRF) {
+            // Legacy waterline skirt skipped on unified cyclorama decks
           } else if (isHotDesert && sharedPierAoGeo && sharedPierAoMat) {
             // Clean dry desert concrete pedestal plinth + shared instanced-friendly Contact AO decal!
             const cap = new THREE.Mesh(footCapGeo, footingMat);
@@ -1272,6 +1128,21 @@ float mnNoise(vec2 p) {
             this.staticGroup.add(pAo);
           }
         }
+      }
+
+      // Batch all pier soffit AO strips for this deck into 1 InstancedMesh!
+      if (soffitPositions.length > 0) {
+        const sGeo = new THREE.BoxGeometry(1.18, 0.55, width * 0.92);
+        const sInst = new THREE.InstancedMesh(sGeo, soffitAOMat, soffitPositions.length);
+        const sDummy = new THREE.Object3D();
+        for (let si = 0; si < soffitPositions.length; si++) {
+          sDummy.position.set(soffitPositions[si][0], soffitPositions[si][1], 0);
+          sDummy.updateMatrix();
+          sInst.setMatrixAt(si, sDummy.matrix);
+        }
+        sInst.instanceMatrix.needsUpdate = true;
+        this.staticGroup.add(sInst);
+        this.levelDisposables.push(sGeo, sInst);
       }
 
       // Physics static box collider aligned flush with top driving face
@@ -1290,34 +1161,26 @@ float mnNoise(vec2 p) {
       this.staticDecks.push({ body: rb, collider: col });
     }
 
-    // Finish Gantry Arch: use hero riveted steel gantry on Industrial AND all photoreal Canyon levels!
-    const heroGantry = this.biomeBuilder.getHeroGantry();
-    if ((level.biome === 'industrial' || isPhotoreal) && heroGantry) {
+    // Finish Gantry Arch: hero riveted steel gantry across all environments
+    const heroGantry = this.heroGantry;
+    if (heroGantry) {
       const gClone = heroGantry.clone(true);
-      this.biomeBuilder.styleL09Materials(gClone, script);
-      gClone.traverse((o) => {
-        if (o instanceof THREE.Mesh) {
-          const ms = Array.isArray(o.material) ? o.material : [o.material];
-          for (const m of ms) if (m) this.levelDisposables.push(m);
-        }
-      });
+      this.styleGantryMaterials(gClone, script);
       gClone.position.set(level.finishX, level.finishY, 0);
-      gClone.scale.setScalar(1.0);
+      gClone.scale.setScalar(0.78);
       this.staticGroup.add(gClone);
-      // Grounded soft radial Contact AO shadow under both finish gantry plinths!
       const gAoTex = createContactAOTexture(128);
       const gAoMat = new THREE.MeshBasicMaterial({ map: gAoTex, transparent: true, opacity: 0.92, depthWrite: false });
       const gAoGeo = new THREE.PlaneGeometry(3.2, 3.2);
-      this.levelDisposables.push(gAoTex, gAoMat, gAoGeo);
-      for (const gz of [-2.85, 2.85]) {
+      this.levelDisposables.push(gAoMat, gAoGeo);
+      for (const gz of [-2.22, 2.22]) {
         const gAo = new THREE.Mesh(gAoGeo, gAoMat);
         gAo.rotation.x = -Math.PI / 2;
         gAo.position.set(level.finishX, level.finishY + 0.02, gz);
         gAo.userData.skipGTAO = true;
         this.staticGroup.add(gAo);
       }
-      // Animated rippling checkered cloth banner + additive crimson beacon lens flares on Rainforest & Hot Desert!
-      if (isRainforest || isHotDesert) {
+      if (true) {
         gClone.updateMatrixWorld(true);
         const bannerReplacers: Array<{ old: THREE.Mesh; box: THREE.Box3; mat: THREE.Material }> = [];
         const beaconPositions: THREE.Vector3[] = [];
@@ -1336,6 +1199,20 @@ float mnNoise(vec2 p) {
             }
           }
         });
+        // Merge non-banner/non-beacon gantry sub-meshes by material (preserves beacon center calc above!)
+        mergeStaticMeshesByMaterial(
+          gClone,
+          (o) =>
+            o instanceof THREE.Mesh &&
+            o.material instanceof THREE.MeshStandardMaterial &&
+            o.material.name.includes('Banner'),
+          false,
+        );
+        gClone.traverse((o) => {
+          if (o instanceof THREE.Mesh && o.name.startsWith('Merged_')) {
+            this.levelDisposables.push(o.geometry);
+          }
+        });
         const checkerTex = this.loader.loadTexture('./assets/textures/pbr/T_CheckerBanner_Hyper_Albedo.png', true, 1);
         for (const br of bannerReplacers) {
           br.old.visible = false;
@@ -1345,62 +1222,78 @@ float mnNoise(vec2 p) {
           const spanY = Math.max(sz.y, 1.15);
           const clothGeo = new THREE.PlaneGeometry(spanZ, spanY, 20, 8);
           clothGeo.rotateY(Math.PI / 2);
-          const clothMat = new THREE.ShaderMaterial({
+          // Lit, shadow-receiving, fog-participating double-sided PBR cloth banner with sheen & wind wave!
+          const windTimeU = { value: 0 };
+          const gustU = { value: 0.4 };
+          const clothMat = new THREE.MeshPhysicalMaterial({
+            map: checkerTex,
+            color: 0xf2f0eb,
             side: THREE.DoubleSide,
-            uniforms: {
-              uMap: { value: checkerTex },
-              uTime: { value: 0 },
-              uHalfY: { value: spanY * 0.5 },
-            },
-            vertexShader: /* glsl */ `
-              uniform float uTime;
-              uniform float uHalfY;
-              varying vec2 vUv;
-              varying float vWave;
-              void main() {
-                vUv = uv;
-                vec3 p = position;
-                float hang = clamp((uHalfY - p.y) / max(0.01, uHalfY * 2.0), 0.0, 1.0);
-                float w = sin(p.z * 2.4 + uTime * 4.2) * 0.18 + sin(p.y * 3.8 - uTime * 5.6) * 0.07;
-                p.x += w * (0.25 + hang * 0.95);
-                vWave = w;
-                gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
-              }
-            `,
-            fragmentShader: /* glsl */ `
-              uniform sampler2D uMap;
-              varying vec2 vUv;
-              varying float vWave;
-              void main() {
-                vec3 c = texture2D(uMap, vUv).rgb * (0.82 + vWave * 0.85);
-                gl_FragColor = vec4(c, 1.0);
-              }
-            `,
+            roughness: 0.84,
+            metalness: 0.0,
+            sheen: 0.45,
+            sheenRoughness: 0.68,
+            sheenColor: new THREE.Color(0xe6e4de),
+            envMapIntensity: 0.9,
           });
+          const ws = Math.max(0.45, this.cycloramaWorld?.windSpeed ?? 1.2);
+          const halfY = spanY * 0.5;
+          clothMat.onBeforeCompile = (shader) => {
+            shader.uniforms.uTime = windTimeU;
+            shader.uniforms.uGust = gustU;
+            shader.uniforms.uHalfY = { value: halfY };
+            shader.uniforms.uWindSpeed = { value: ws };
+            shader.vertexShader = shader.vertexShader
+              .replace(
+                '#include <common>',
+                `#include <common>\nuniform float uTime;\nuniform float uGust;\nuniform float uHalfY;\nuniform float uWindSpeed;`,
+              )
+              .replace(
+                '#include <beginnormal_vertex>',
+                `#include <beginnormal_vertex>
+float clHangN = clamp((uHalfY - position.y) / max(0.01, uHalfY * 2.0), 0.0, 1.0);
+float clGustN = 0.72 + uGust * 0.78;
+float dwdz = cos(position.z * 2.4 + uTime * 3.8 * uWindSpeed) * 2.4 * (0.11 + 0.06 * uWindSpeed) * clGustN * (0.20 + clHangN * 0.92);
+objectNormal = normalize(objectNormal + vec3(0.0, 0.0, -dwdz * 0.45));`,
+              )
+              .replace(
+                '#include <begin_vertex>',
+                `#include <begin_vertex>
+float clHang = clamp((uHalfY - position.y) / max(0.01, uHalfY * 2.0), 0.0, 1.0);
+float clGust = 0.72 + uGust * 0.78;
+float clW = sin(position.z * 2.4 + uTime * 3.8 * uWindSpeed) * (0.11 + 0.06 * uWindSpeed) + sin(position.y * 3.8 - uTime * 5.0 * uWindSpeed) * (0.035 + 0.025 * uWindSpeed);
+transformed.x += clW * clGust * (0.20 + clHang * 0.92);`,
+              );
+          };
+          clothMat.customProgramCacheKey = () => `gantry_pbr_cloth_v2_${ws.toFixed(2)}`;
           const cloth = new THREE.Mesh(clothGeo, clothMat);
           cloth.position.copy(ctr);
           cloth.castShadow = true;
+          cloth.receiveShadow = true;
           this.envGroup.add(cloth);
-          this.animatedMaterials.push(clothMat);
+          this.animatedTimeUniforms.push(windTimeU);
+          this.animatedGustUniforms.push(gustU);
           this.levelDisposables.push(clothGeo, clothMat);
         }
 
-        // Additive crimson glass beacon lens-flare glow sprites matching reference!
-        const flareCanvas = document.createElement('canvas');
-        flareCanvas.width = 128;
-        flareCanvas.height = 128;
-        const fCtx = flareCanvas.getContext('2d')!;
-        const fg = fCtx.createRadialGradient(64, 64, 4, 64, 64, 62);
-        fg.addColorStop(0, 'rgba(255,220,210,1.0)');
-        fg.addColorStop(0.22, 'rgba(255,60,40,0.85)');
-        fg.addColorStop(0.60, 'rgba(255,28,16,0.20)');
-        fg.addColorStop(1, 'rgba(255,10,10,0.0)');
-        fCtx.fillStyle = fg;
-        fCtx.fillRect(0, 0, 128, 128);
-        const flareTex = new THREE.CanvasTexture(flareCanvas);
-        flareTex.colorSpace = THREE.SRGBColorSpace;
+        // Additive crimson glass beacon lens-flare glow sprites matching reference (cached texture!)
+        if (!this.flareTex) {
+          const flareCanvas = document.createElement('canvas');
+          flareCanvas.width = 128;
+          flareCanvas.height = 128;
+          const fCtx = flareCanvas.getContext('2d')!;
+          const fg = fCtx.createRadialGradient(64, 64, 4, 64, 64, 62);
+          fg.addColorStop(0, 'rgba(255,220,210,1.0)');
+          fg.addColorStop(0.22, 'rgba(255,60,40,0.85)');
+          fg.addColorStop(0.60, 'rgba(255,28,16,0.20)');
+          fg.addColorStop(1, 'rgba(255,10,10,0.0)');
+          fCtx.fillStyle = fg;
+          fCtx.fillRect(0, 0, 128, 128);
+          this.flareTex = new THREE.CanvasTexture(flareCanvas);
+          this.flareTex.colorSpace = THREE.SRGBColorSpace;
+        }
         const flareMat = new THREE.SpriteMaterial({
-          map: flareTex,
+          map: this.flareTex,
           transparent: true,
           opacity: 0.72,
           blending: THREE.AdditiveBlending,
@@ -1416,7 +1309,7 @@ float mnNoise(vec2 p) {
           this.envGroup.add(sp);
           this.beaconFlares.push(sp);
         }
-        this.levelDisposables.push(flareTex, flareMat);
+        this.levelDisposables.push(flareMat);
 
         // Coiled dock rope props beside the right gantry plinth (matches reference image!)
         const ropeMat = new THREE.MeshStandardMaterial({ color: 0x826a48, roughness: 0.92, metalness: 0.02 });
@@ -1471,12 +1364,10 @@ float mnNoise(vec2 p) {
     }
 
     // Batch static decks, H-beams, cross-ties, braces, guardrails, footings & ropes to slash draw calls!
-    const foamSet = new Set<THREE.Object3D>(this.foamRings.map((f) => f.mesh));
     mergeStaticMeshesByMaterial(
       this.staticGroup,
       (obj) =>
         obj instanceof THREE.InstancedMesh ||
-        foamSet.has(obj) ||
         obj.name.includes('FinishGantry') ||
         (obj instanceof THREE.Mesh && !Array.isArray(obj.material) && obj.material.transparent),
       true,
@@ -1488,11 +1379,8 @@ float mnNoise(vec2 p) {
     });
   }
 
-  private buildEnvironment(level: LevelDefinition, script: BiomeColorScript): void {
-    if (this.photorealCanyon || this.rainforestWorld || this.desertWorld) return; // Handled directly by dedicated world builders!
-    const built = this.biomeBuilder.build(level, script, this.envGroup, this.fx, this.loader);
-    this.chimneyTops = built.chimneyTops;
-    this.balloons = built.balloons;
+  private buildEnvironment(_level: LevelDefinition, _script: BiomeColorScript): void {
+    // Handled by CycloramaBackdropWorld across all environments.
   }
 
   private buildHintArc(level: LevelDefinition): void {
@@ -1511,13 +1399,13 @@ float mnNoise(vec2 p) {
     }
     inst.instanceMatrix.needsUpdate = true;
     this.hintGroup.add(inst);
-    this.levelDisposables.push(dotGeo, dotMat);
+    this.levelDisposables.push(dotGeo, dotMat, inst);
   }
 
   private startEntryIfEligible(level: LevelDefinition, spawnY: number): void {
     const launchDeck = level.decks.find((d) => d.id === 'launch') ?? level.decks[0];
     const flatLaunch = launchDeck && Math.abs(launchDeck.y2 - launchDeck.y1) < 0.05;
-    if ((level.biome === 'rainforest' || level.biome === 'hot_desert') && flatLaunch) {
+    if (flatLaunch) {
       this.entryActive = true;
       this.entryTime = 0;
       this.entryTargetX = level.spawn.x;
@@ -1556,10 +1444,10 @@ float mnNoise(vec2 p) {
       this.lastHudOpacityStr = '1.00';
       this.hudScrEl.style.opacity = '1.00';
     }
-    this.lastLetterboxStr = '0.00vh';
+    this.lastLetterboxStr = 'scaleY(0)';
     if (this.lbTopEl && this.lbBotEl) {
-      this.lbTopEl.style.height = '0.00vh';
-      this.lbBotEl.style.height = '0.00vh';
+      this.lbTopEl.style.transform = 'scaleY(0)';
+      this.lbBotEl.style.transform = 'scaleY(0)';
     }
     this.shadowDirty = true;
   }
@@ -1635,43 +1523,38 @@ float mnNoise(vec2 p) {
     return this.currentLevel;
   }
 
+  private getWeatherQualityScale(): number {
+    const q = this.engine.getQuality();
+    return q === 'low' ? 0.48 : q === 'medium' ? 0.72 : 1.0;
+  }
+
+  getWindState(): { currentWind: number; gustEnvelope: number; stormFactor: number } {
+    const cw = this.cycloramaWorld;
+    return {
+      currentWind: cw?.currentWind ?? 0.6,
+      gustEnvelope: cw?.gustEnvelope ?? 0.0,
+      stormFactor: cw?.stormFactor ?? 0.2,
+    };
+  }
+
   update(dt: number): void {
     if (!this.currentLevel) return;
     this.totalTime += dt;
-    this.skyDome?.update(this.totalTime);
-    this.waterFloor?.update(this.totalTime);
-    this.photorealCanyon?.update(this.totalTime);
-    this.rainforestWorld?.update(this.totalTime);
-    this.desertWorld?.update(this.totalTime);
-    for (const pr of this.puddleReflectors) pr.update(this.totalTime);
-    for (const mat of this.animatedMaterials) mat.uniforms.uTime.value = this.totalTime;
+    this.cycloramaWorld?.update(this.totalTime, this.engine.camera, this.getWeatherQualityScale());
+    if (this.bounceLight && this.currentLevel.biome === 'mangrove' && this.cycloramaWorld) {
+      // Shimmering turquoise water-caustic bounce light on pier undersides (0 extra draw calls!)
+      this.bounceLight.intensity = 0.96 + this.cycloramaWorld.causticPulse * 0.42;
+    }
+    const liveGust = this.cycloramaWorld?.gustEnvelope ?? 0.4;
+    for (const u of this.animatedTimeUniforms) u.value = this.totalTime;
+    for (const g of this.animatedGustUniforms) g.value = liveGust;
     for (let i = 0; i < this.beaconFlares.length; i++) {
-      const pulse = 1.4 + Math.sin(this.totalTime * 6.0 + i * Math.PI) * 0.32;
+      // Alternating subtle strobe beacon glow synced across the gantry towers
+      const pulse = 1.38 + Math.sin(this.totalTime * 5.4 + i * Math.PI) * 0.34;
       this.beaconFlares[i].scale.set(pulse, pulse, 1);
     }
     this.drawController.update(dt);
     this.fx.update(dt);
-
-    // Emit rising Arcane painted smoke puffs from industrial smokestacks
-    if (this.chimneyTops.length > 0) {
-      this.chimneyTimer += dt;
-      if (this.chimneyTimer >= 0.35) {
-        this.chimneyTimer = 0;
-        const c = this.chimneyTops[Math.floor(Math.random() * this.chimneyTops.length)];
-        this.fx.spawnSmoke(c, 0x8ea0a4, 1, 1.8);
-      }
-    }
-
-    // Gently pulse shoreline foam rings around submerged pier footings!
-    for (const fr of this.foamRings) {
-      const s = 0.96 + Math.sin(this.totalTime * 1.9 + fr.phase) * 0.08;
-      fr.mesh.scale.set(s, s, 1);
-    }
-
-    // Gently bob Canyon hot-air balloons
-    for (const b of this.balloons) {
-      b.obj.position.y = b.baseY + Math.sin(this.totalTime * 0.55 + b.phase) * 1.4;
-    }
 
     if (this.phase === 'paused') return;
 
@@ -1718,12 +1601,12 @@ float mnNoise(vec2 p) {
         const smokeStep = u > 0.42 ? 0.036 : 0.055;
         if (speedApprox > 2.2 && this.entrySmokeTimer >= smokeStep) {
           this.entrySmokeTimer = 0;
-          const isDesertEntry = this.currentLevel?.biome === 'hot_desert';
-          const sprayCol = isDesertEntry ? 0xe5c792 : 0xd7eae6;
-          this.fx.spawnSmoke({ x: x - 1.55, y: y - 0.42, z: 0.78 }, sprayCol, 1, isDesertEntry ? 2.9 : 2.3);
-          this.fx.spawnSmoke({ x: x - 1.55, y: y - 0.42, z: -0.78 }, sprayCol, 1, isDesertEntry ? 2.5 : 2.0);
+          const sprayCol = this.cycloramaWorld?.sprayHex ?? 0xd7eae6;
+          const isDryGust = this.currentLevel?.biome === 'hot_desert' || this.currentLevel?.biome === 'savanna';
+          this.fx.spawnSmoke({ x: x - 1.55, y: y - 0.42, z: 0.78 }, sprayCol, 1, isDryGust ? 2.9 : 2.3);
+          this.fx.spawnSmoke({ x: x - 1.55, y: y - 0.42, z: -0.78 }, sprayCol, 1, isDryGust ? 2.5 : 2.0);
           if (u > 0.55) {
-            this.fx.spawnSmoke({ x: x + 1.25, y: y - 0.48, z: 0.85 }, sprayCol, 1, isDesertEntry ? 2.1 : 1.6);
+            this.fx.spawnSmoke({ x: x + 1.25, y: y - 0.48, z: 0.85 }, sprayCol, 1, isDryGust ? 2.1 : 1.6);
           }
         }
         this.entryStage = 'drive';
@@ -1734,8 +1617,8 @@ float mnNoise(vec2 p) {
           this.shadowDirty = true; // Bake 1 final razor shadow map at stopped spawn.x, then cache through hold + zoom!
           this.cameraRig.triggerBrakeSettle();
           this.engine.pulseChromaticAberration(0.008);
-          const isDesertBrake = this.currentLevel?.biome === 'hot_desert';
-          const bCol = isDesertBrake ? 0xe2c088 : 0xd8ece8;
+          const bCol = this.cycloramaWorld?.sprayHex ?? 0xd8ece8;
+          const isDesertBrake = this.currentLevel?.biome === 'hot_desert' || this.currentLevel?.biome === 'savanna';
           this.fx.spawnSmoke({ x: this.entryTargetX + 1.4, y: this.entryBaseY - 0.48, z: 0.72 }, bCol, 3, isDesertBrake ? 2.4 : 1.9);
           this.fx.spawnSmoke({ x: this.entryTargetX - 1.5, y: this.entryBaseY - 0.45, z: 0.72 }, bCol, 2, isDesertBrake ? 2.1 : 1.6);
         }
@@ -1794,25 +1677,28 @@ float mnNoise(vec2 p) {
       const { hitSpikes } = this.props.update(dt * timeScale, this.vehicle, this.phase === 'run');
       if (hitSpikes) this.hitSpikesFlag = true;
 
-      const isDesert = this.currentLevel?.biome === 'hot_desert';
-      // Painted tire dust / wet rain spray wake while accelerating
+      const isDry = this.currentLevel?.biome === 'hot_desert' || this.currentLevel?.biome === 'savanna';
+      const isSnow = this.currentLevel?.biome === 'alpine';
       if (this.phase === 'run' && this.vehicle.getGroundedCount() > 0 && this.vehicle.getSpeedMps() > 5) {
-        if (Math.random() < dt * (this.currentLevel.biome === 'rainforest' ? 28 : isDesert ? 34 : 16)) {
+        const isWet = this.currentLevel.biome === 'rainforest' || this.currentLevel.biome === 'wetland' || this.currentLevel.biome === 'mangrove' || this.currentLevel.biome === 'taiga';
+        if (Math.random() < dt * (isWet ? 26 : isDry || isSnow ? 32 : 16)) {
           const vp = this.vehicle.getPosition(this.tmpPos);
-          const isRF = this.currentLevel.biome === 'rainforest';
-          const sprayCol = isRF ? 0xd9ece8 : isDesert ? 0xe6c896 : 0xc2b59f;
-          this.fx.spawnSmoke({ x: vp.x - 1.6, y: vp.y - 0.35, z: vp.z + 0.6 }, sprayCol, isRF || isDesert ? 2 : 1, isRF ? 2.8 : isDesert ? 3.4 : 1.4);
-          if (isRF || isDesert) {
-            this.fx.spawnSmoke({ x: vp.x - 1.6, y: vp.y - 0.35, z: vp.z - 0.6 }, sprayCol, 1, isDesert ? 3.0 : 2.5);
+          const sprayCol = this.cycloramaWorld?.sprayHex ?? 0xd9ece8;
+          this.tmpFxPos.x = vp.x - 1.6;
+          this.tmpFxPos.y = vp.y - 0.35;
+          this.tmpFxPos.z = vp.z + 0.6;
+          this.fx.spawnSmoke(this.tmpFxPos, sprayCol, isWet || isDry || isSnow ? 2 : 1, isDry ? 3.2 : 2.6);
+          if (isWet || isDry || isSnow) {
+            this.tmpFxPos.z = vp.z - 0.6;
+            this.fx.spawnSmoke(this.tmpFxPos, sprayCol, 1, isDry ? 2.8 : 2.3);
           }
         }
       }
 
-      // Dramatic lagoon plunge splash (water biomes) OR dry sand dust crater puff (Hot Desert)!
       if (!this.waterSplashTriggered && this.vehicle.getPosition(this.tmpPos).y <= this.currentLevel.groundY + 0.6) {
         this.waterSplashTriggered = true;
         const sp = this.vehicle.getPosition(this.tmpPos);
-        if (isDesert) {
+        if (isDry) {
           this.fx.spawnSmoke({ x: sp.x, y: this.currentLevel.groundY + 0.6, z: sp.z }, 0xdcb985, 16, 8.2);
           this.fx.spawnSparks({ x: sp.x, y: this.currentLevel.groundY + 0.4, z: sp.z }, 0xd8a86a, 12, 9);
           this.fx.spawnShockwave({ x: sp.x, y: this.currentLevel.groundY + 0.3, z: sp.z }, 0xe0c08a, 7.5);
@@ -1863,15 +1749,17 @@ float mnNoise(vec2 p) {
       entryStage: this.entryActive ? this.entryStage : 'done',
       entryProgress: this.entryActive ? this.entryStageProgress : 1,
     });
-    // Drive ultra-sleek anamorphic cinema letterbox bars smoothly (cached refs, zero thrashing!)
+    // Zero-lag lock: sync sky dome center to camera AFTER cameraRig updates position!
+    this.cycloramaWorld?.syncCamera(this.engine.camera);
+    // Drive ultra-sleek anamorphic cinema letterbox bars on the GPU compositor via scaleY (zero layout reflow!)
     if (!this.lbTopEl) this.lbTopEl = document.getElementById('cinema-bar-top');
     if (!this.lbBotEl) this.lbBotEl = document.getElementById('cinema-bar-bot');
     const lb = this.cameraRig.getLetterboxAmount();
-    const h = `${(lb * 6.8).toFixed(2)}vh`;
-    if (h !== this.lastLetterboxStr && this.lbTopEl && this.lbBotEl) {
-      this.lastLetterboxStr = h;
-      this.lbTopEl.style.height = h;
-      this.lbBotEl.style.height = h;
+    const tr = `scaleY(${lb.toFixed(3)})`;
+    if (tr !== this.lastLetterboxStr && this.lbTopEl && this.lbBotEl) {
+      this.lastLetterboxStr = tr;
+      this.lbTopEl.style.transform = tr;
+      this.lbBotEl.style.transform = tr;
     }
     // Keep HUD unobtrusive during close-up car drive-in; fade smoothly in during zoom-out reveal!
     if (!this.hudScrEl) this.hudScrEl = document.getElementById('scr-hud');
@@ -1946,33 +1834,24 @@ float mnNoise(vec2 p) {
     });
   }
 
+  setParityNeutral(enabled: boolean): void {
+    const tm = this.engine.getToneMappingState();
+    this.cycloramaWorld?.setParityNeutral(enabled);
+    this.cycloramaWorld?.setToneMappingState(tm.isNeutral, tm.exposure);
+  }
+
   getScript(): BiomeColorScript | null {
     return this.currentScript;
   }
 
   private clearLevel(): void {
-    this.skyDome?.dispose();
-    this.skyDome = null;
-    this.waterFloor?.dispose();
-    this.waterFloor = null;
-    this.photorealCanyon?.dispose();
-    this.photorealCanyon = null;
-    this.rainforestWorld?.dispose();
-    this.rainforestWorld = null;
-    this.desertWorld?.dispose();
-    this.desertWorld = null;
-    for (const pr of this.puddleReflectors) pr.dispose();
-    this.puddleReflectors = [];
-    this.animatedMaterials = [];
+    this.cycloramaWorld?.dispose();
+    this.cycloramaWorld = null;
+    this.animatedTimeUniforms = [];
+    this.animatedGustUniforms = [];
     this.beaconFlares = [];
     this.entryActive = false;
     this.entryStage = 'done';
-    this.mirrorGuard.isReflecting = false;
-    this.mirrorGuard.skipObjects = undefined;
-    this.mirrorGuard.puddleSkipObjects = undefined;
-    this.balloons = [];
-    this.foamRings = [];
-    this.chimneyTops = [];
     for (const d of this.levelDisposables) d.dispose();
     this.levelDisposables = [];
     for (const d of this.staticDecks) {
@@ -1980,6 +1859,7 @@ float mnNoise(vec2 p) {
       this.physics.world.removeRigidBody(d.body);
     }
     this.staticDecks = [];
+    this.disposeLights();
     for (const g of [this.staticGroup, this.envGroup, this.hintGroup]) {
       while (g.children.length > 0) g.remove(g.children[0]);
     }
@@ -1987,6 +1867,8 @@ float mnNoise(vec2 p) {
 
   dispose(): void {
     this.clearLevel();
+    this.flareTex?.dispose();
+    this.flareTex = null;
     this.fx.dispose();
     this.drawController.dispose();
     this.vehicle.dispose();

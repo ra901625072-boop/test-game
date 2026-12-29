@@ -7,6 +7,7 @@ import type { PropPlacement } from '../world/levels/types.ts';
 import type { VehicleRig } from './VehicleRig.ts';
 import { applyArcaneRealism, type BiomeColorScript } from '../shaders/ArcaneRealismMaterial.ts';
 import type { AssetLoader } from '../world/AssetLoader.ts';
+import { createContactAOTexture } from '../world/DeckSurfaceMaps.ts';
 import { mergeStaticMeshesByMaterial } from '../world/mergeStaticMeshes.ts';
 
 interface DynamicProp {
@@ -61,19 +62,30 @@ export class DestructibleProps {
   private stars = 0;
   private animTime = 0;
   private readonly tmpBallWorld = new THREE.Vector3();
+  private readonly tmpCarPos = new THREE.Vector3();
+  private readonly tmpOrigin = new THREE.Vector3();
+  private readonly tmpDiff = new THREE.Vector3();
+  private readonly tmpDummy = new THREE.Object3D();
   private sharedMaterials: THREE.Material[] = [];
   private sharedGeometries: THREE.BufferGeometry[] = [];
   private sharedTextures: THREE.Texture[] = [];
+  private pickupGlowTex: THREE.CanvasTexture | null = null;
+  private shardPlankGeo: THREE.BoxGeometry | null = null;
+  private shardPlankMat: THREE.MeshStandardMaterial | null = null;
   private hexCoinTemplate: THREE.Object3D | null = null;
   private woodTex: THREE.Texture | null = null;
   private woodNorm: THREE.Texture | null = null;
+  private woodOrm: THREE.Texture | null = null;
   private hazardTex: THREE.Texture | null = null;
   private hazardNorm: THREE.Texture | null = null;
   private concreteTex: THREE.Texture | null = null;
   private concreteNorm: THREE.Texture | null = null;
+  private concreteOrm: THREE.Texture | null = null;
   private steelNorm: THREE.Texture | null = null;
+  private steelOrm: THREE.Texture | null = null;
   private drumTex: THREE.Texture | null = null;
   private drumNorm: THREE.Texture | null = null;
+  private drumOrm: THREE.Texture | null = null;
 
   constructor(
     private readonly scene: THREE.Scene,
@@ -88,18 +100,23 @@ export class DestructibleProps {
     try {
       const coinGltf = await loader.loadGLTF('./assets/models/hex_coin.glb');
       this.hexCoinTemplate = coinGltf.scene;
+      mergeStaticMeshesByMaterial(this.hexCoinTemplate);
     } catch (e) {
       console.warn('hex_coin.glb load failed, using fallback:', e);
     }
     this.woodTex = loader.loadTexture('./assets/textures/hyper/T_WoodCrate_Hyper_Albedo.png', true, 1);
     this.woodNorm = loader.loadTexture('./assets/textures/hyper/T_WoodCrate_Hyper_Normal.png', false, 1);
+    this.woodOrm = loader.loadORM('./assets/textures/hyper/T_WoodCrate_Hyper_ORM.webp', 1);
     this.hazardTex = loader.loadTexture('./assets/textures/hyper/T_Hazard_Albedo.png', true, 1);
     this.hazardNorm = loader.loadTexture('./assets/textures/hyper/T_Hazard_Normal.png', false, 1);
     this.concreteTex = loader.loadTexture('./assets/textures/hyper/T_WetConcrete_Albedo.png', true, 1);
     this.concreteNorm = loader.loadTexture('./assets/textures/hyper/T_WetConcrete_Normal.png', false, 1);
+    this.concreteOrm = loader.loadORM('./assets/textures/hyper/T_WetConcrete_ORM.webp', 1);
     this.steelNorm = loader.loadTexture('./assets/textures/hyper/T_RustSteel_Normal.png', false, 1);
+    this.steelOrm = loader.loadORM('./assets/textures/hyper/T_RustSteel_ORM.webp', 1);
     this.drumTex = loader.loadTexture('./assets/textures/hyper/T_OilDrum_Albedo.png', true, 1);
     this.drumNorm = loader.loadTexture('./assets/textures/hyper/T_OilDrum_Normal.png', false, 1);
+    this.drumOrm = loader.loadORM('./assets/textures/hyper/T_OilDrum_ORM.webp', 1);
   }
 
   load(placements: PropPlacement[], script?: BiomeColorScript, brushTex?: THREE.Texture | null): void {
@@ -108,28 +125,38 @@ export class DestructibleProps {
     this.coins = 0;
     this.stars = 0;
 
-    // Rich Hyper-Real PBR + subtle Arcane rim materials with real tangent-space Normal Maps!
+    // Rich Hyper-Real PBR materials driven by packed ORM (R=AO, G=Roughness, B=Metallic) + OpenGL +Y normals!
     const crateMat = this.trackMat(new THREE.MeshStandardMaterial({
       color: 0xebd0a8,
       map: this.woodTex ?? undefined,
       normalMap: this.woodNorm ?? undefined,
       normalScale: new THREE.Vector2(1.35, 1.35),
-      roughness: 0.72,
-      metalness: 0.04,
+      aoMap: this.woodOrm ?? undefined,
+      aoMapIntensity: 0.72,
+      roughnessMap: this.woodOrm ?? undefined,
+      roughness: 1.0,
+      metalness: 0.02,
     }));
     const crateBandMat = this.trackMat(new THREE.MeshStandardMaterial({
       color: 0x3b2d22,
       normalMap: this.steelNorm ?? undefined,
-      roughness: 0.65,
-      metalness: 0.45,
+      aoMap: this.steelOrm ?? undefined,
+      roughnessMap: this.steelOrm ?? undefined,
+      metalnessMap: this.steelOrm ?? undefined,
+      roughness: 1.0,
+      metalness: 0.85,
     }));
     const drumMat = this.trackMat(new THREE.MeshStandardMaterial({
       color: 0xebe0d2,
       map: this.drumTex ?? undefined,
       normalMap: this.drumNorm ?? this.steelNorm ?? undefined,
       normalScale: new THREE.Vector2(1.35, 1.35),
-      roughness: 0.42,
-      metalness: 0.62,
+      aoMap: this.drumOrm ?? undefined,
+      aoMapIntensity: 0.70,
+      roughnessMap: this.drumOrm ?? undefined,
+      metalnessMap: this.drumOrm ?? undefined,
+      roughness: 1.0,
+      metalness: 1.0,
     }));
     const drumStripeMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0xf4ece0, roughness: 0.42 }));
     const barrierMat = this.trackMat(new THREE.MeshStandardMaterial({
@@ -137,8 +164,11 @@ export class DestructibleProps {
       map: this.concreteTex ?? undefined,
       normalMap: this.concreteNorm ?? undefined,
       normalScale: new THREE.Vector2(1.3, 1.3),
-      roughness: 0.82,
-      metalness: 0.06,
+      aoMap: this.concreteOrm ?? undefined,
+      aoMapIntensity: 0.72,
+      roughnessMap: this.concreteOrm ?? undefined,
+      roughness: 1.0,
+      metalness: 0.04,
     }));
     const coneMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.42 }));
     const spikeMat = this.trackMat(new THREE.MeshStandardMaterial({
@@ -155,26 +185,26 @@ export class DestructibleProps {
       roughness: 0.48,
       metalness: 0.28,
     }));
-    const coinMat = this.trackMat(new THREE.MeshStandardMaterial({
-      color: 0xf4b619,
-      emissive: new THREE.Color(0xd98a00),
-      emissiveIntensity: 0.68,
-      roughness: 0.16,
-      metalness: 0.92,
-      envMapIntensity: 2.0,
+    // Hyper-real chamfered brushed PBR metallic gold (replaces cartoon BackSide outline!)
+    const coinMat = this.trackMat(new THREE.MeshPhysicalMaterial({
+      color: 0xf5c13b,
+      emissive: new THREE.Color(0x523100),
+      emissiveIntensity: 0.18,
+      roughness: 0.17,
+      metalness: 0.96,
+      clearcoat: 0.35,
+      clearcoatRoughness: 0.14,
+      envMapIntensity: 2.25,
     }));
-    const starMat = this.trackMat(new THREE.MeshStandardMaterial({
-      color: 0xf6bc16,
-      emissive: new THREE.Color(0xe09000),
-      emissiveIntensity: 0.72,
+    const starMat = this.trackMat(new THREE.MeshPhysicalMaterial({
+      color: 0xf7c948,
+      emissive: new THREE.Color(0x613a00),
+      emissiveIntensity: 0.22,
       roughness: 0.14,
-      metalness: 0.92,
-      envMapIntensity: 2.05,
-    }));
-    // Crisp dark bronze-espresso back-face outline hull so coins & stars pop boldly over bright desert sand!
-    const pickupOutlineMat = this.trackMat(new THREE.MeshBasicMaterial({
-      color: 0x261508,
-      side: THREE.BackSide,
+      metalness: 0.96,
+      clearcoat: 0.40,
+      clearcoatRoughness: 0.12,
+      envMapIntensity: 2.35,
     }));
 
     if (script) {
@@ -217,48 +247,66 @@ export class DestructibleProps {
     );
     starGeo.center();
 
-    // Crisp tight glint sparkle behind stars & coins (avoids muddy bright-sand washout!)
-    const glowCanvas = document.createElement('canvas');
-    glowCanvas.width = 128;
-    glowCanvas.height = 128;
-    const gc = glowCanvas.getContext('2d')!;
-    const gg = gc.createRadialGradient(64, 64, 2, 64, 64, 54);
-    gg.addColorStop(0.0, 'rgba(255, 248, 210, 0.92)');
-    gg.addColorStop(0.24, 'rgba(255, 206, 84, 0.36)');
-    gg.addColorStop(0.65, 'rgba(220, 140, 20, 0.08)');
-    gg.addColorStop(1.0, 'rgba(200, 120, 10, 0.0)');
-    gc.fillStyle = gg;
-    gc.fillRect(0, 0, 128, 128);
-    const pickupGlowTex = new THREE.CanvasTexture(glowCanvas);
-    pickupGlowTex.colorSpace = THREE.SRGBColorSpace;
-    this.sharedTextures.push(pickupGlowTex);
+    // Crisp tight glint sparkle behind stars & coins (cached once across level reloads!)
+    if (!this.pickupGlowTex) {
+      const glowCanvas = document.createElement('canvas');
+      glowCanvas.width = 128;
+      glowCanvas.height = 128;
+      const gc = glowCanvas.getContext('2d')!;
+      const gg = gc.createRadialGradient(64, 64, 2, 64, 64, 54);
+      gg.addColorStop(0.0, 'rgba(255, 248, 210, 0.92)');
+      gg.addColorStop(0.24, 'rgba(255, 206, 84, 0.36)');
+      gg.addColorStop(0.65, 'rgba(220, 140, 20, 0.08)');
+      gg.addColorStop(1.0, 'rgba(200, 120, 10, 0.0)');
+      gc.fillStyle = gg;
+      gc.fillRect(0, 0, 128, 128);
+      this.pickupGlowTex = new THREE.CanvasTexture(glowCanvas);
+      this.pickupGlowTex.colorSpace = THREE.SRGBColorSpace;
+    }
     const pickupGlowMat = this.trackMat(
       new THREE.SpriteMaterial({
-        map: pickupGlowTex,
+        map: this.pickupGlowTex,
         transparent: true,
-        opacity: 0.56,
+        opacity: 0.34,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       }),
     );
 
-    // Soft feathered radial Contact AO shadow texture under bottom crates & oil drums!
-    const aoCanvas = document.createElement('canvas');
-    aoCanvas.width = 128;
-    aoCanvas.height = 128;
-    const ac = aoCanvas.getContext('2d')!;
-    const aog = ac.createRadialGradient(64, 64, 4, 64, 64, 62);
-    aog.addColorStop(0.0, 'rgba(3, 6, 8, 0.80)');
-    aog.addColorStop(0.48, 'rgba(3, 6, 8, 0.44)');
-    aog.addColorStop(0.82, 'rgba(3, 6, 8, 0.14)');
-    aog.addColorStop(1.0, 'rgba(3, 6, 8, 0.0)');
-    ac.fillStyle = aog;
-    ac.fillRect(0, 0, 128, 128);
-    const contactAOTex = new THREE.CanvasTexture(aoCanvas);
-    contactAOTex.colorSpace = THREE.SRGBColorSpace;
-    this.sharedTextures.push(contactAOTex);
+    // Shared cached soft feathered radial Contact AO shadow texture under bottom crates & oil drums!
+    const contactAOTex = createContactAOTexture(128);
     const crateAOMat = this.trackMat(new THREE.MeshBasicMaterial({ map: contactAOTex, transparent: true, opacity: 0.85, depthWrite: false }));
     const drumAOMat = this.trackMat(new THREE.MeshBasicMaterial({ map: contactAOTex, transparent: true, opacity: 0.90, depthWrite: false }));
+
+    // Loop-invariant shared geometries & materials (zero per-prop churn!)
+    const diagGeo = this.trackGeo(new THREE.BoxGeometry(1.38, 0.11, 1.15));
+    const cornerGeo = this.trackGeo(new THREE.BoxGeometry(0.18, 0.18, 1.16));
+    const cAoGeo = this.trackGeo(new THREE.PlaneGeometry(2.25, 2.25));
+    const hoopGeo = this.trackGeo(new THREE.TorusGeometry(0.515, 0.028, 8, 20));
+    const bungGeo = this.trackGeo(new THREE.CylinderGeometry(0.06, 0.06, 0.06, 8));
+    const dAoGeo = this.trackGeo(new THREE.PlaneGeometry(1.9, 1.9));
+    const spikeConeGeo = this.trackGeo(new THREE.ConeGeometry(0.18, 0.95, 6));
+    const ringOuterGeo = this.trackGeo(new THREE.TorusGeometry(2.65, 0.22, 10, 28));
+    const ringInnerGeo = this.trackGeo(new THREE.TorusGeometry(2.38, 0.08, 8, 28));
+    const ringOuterMat = this.trackMat(new THREE.MeshStandardMaterial({
+      color: 0xff8c24,
+      emissive: new THREE.Color(0xff6b1a),
+      emissiveIntensity: 2.0,
+      roughness: 0.3,
+    }));
+    const ringInnerMat = this.trackMat(new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.85 }));
+    const glassGeo = this.trackGeo(new THREE.BoxGeometry(0.22, 2.2, 3.0));
+    const glassMat = this.trackMat(new THREE.MeshStandardMaterial({
+      color: 0x8be9ff,
+      transparent: true,
+      opacity: 0.54,
+      roughness: 0.08,
+      metalness: 0.25,
+    }));
+    const ballChainGeo = this.trackGeo(new THREE.CylinderGeometry(0.1, 0.1, 7.5, 8));
+    const ballSphereGeo = this.trackGeo(new THREE.SphereGeometry(1.35, 16, 14));
+    this.shardPlankGeo = this.trackGeo(new THREE.BoxGeometry(0.68, 0.16, 0.22));
+    this.shardPlankMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0x8f5f32, roughness: 0.85 }));
 
     for (const p of placements) {
       const z = p.z ?? 0;
@@ -278,10 +326,9 @@ export class DestructibleProps {
         b2.castShadow = true;
         b2.receiveShadow = true;
         // Diagonal timber brace + 4 iron corner L-brackets for hyper-real shipping crate micro-detail!
-        const diag = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(1.38, 0.11, 1.15)), crateBandMat);
+        const diag = new THREE.Mesh(diagGeo, crateBandMat);
         diag.rotation.z = 0.78;
         diag.castShadow = true;
-        const cornerGeo = this.trackGeo(new THREE.BoxGeometry(0.18, 0.18, 1.16));
         for (const [cx, cy] of [[-0.48, -0.48], [0.48, -0.48], [-0.48, 0.48], [0.48, 0.48]]) {
           const cb = new THREE.Mesh(cornerGeo, spikeMat);
           cb.position.set(cx, cy, 0);
@@ -292,7 +339,7 @@ export class DestructibleProps {
           (other) => other !== p && other.kind === 'crate' && Math.abs(other.x - p.x) < 0.7 && other.y < p.y - 0.35 && other.y > p.y - 1.6,
         );
         if (!hasCrateBelow) {
-          const cAo = new THREE.Mesh(this.trackGeo(new THREE.PlaneGeometry(2.25, 2.25)), crateAOMat);
+          const cAo = new THREE.Mesh(cAoGeo, crateAOMat);
           cAo.rotation.x = -Math.PI / 2;
           cAo.position.y = -0.53;
           cAo.userData.skipGTAO = true;
@@ -333,20 +380,18 @@ export class DestructibleProps {
         bodyMesh.castShadow = true;
         const stripe = new THREE.Mesh(drumStripeGeo, drumStripeMat);
         // 3D rolled steel chime hoops & top bung caps (photoreal 55-gallon drum!)
-        const hoopGeo = this.trackGeo(new THREE.TorusGeometry(0.515, 0.028, 8, 22));
         for (const hy of [-0.63, -0.22, 0.22, 0.63]) {
           const hoop = new THREE.Mesh(hoopGeo, spikeMat);
           hoop.rotation.x = Math.PI / 2;
           hoop.position.y = hy;
           g.add(hoop);
         }
-        const bungGeo = this.trackGeo(new THREE.CylinderGeometry(0.06, 0.06, 0.06, 8));
         const bL = new THREE.Mesh(bungGeo, spikeMat);
         bL.position.set(-0.22, 0.68, 0.05);
         const bR = new THREE.Mesh(bungGeo, spikeMat);
         bR.position.set(0.24, 0.68, -0.08);
         // Grounded soft radial Contact AO shadow right under oil drum!
-        const dAo = new THREE.Mesh(this.trackGeo(new THREE.PlaneGeometry(1.9, 1.9)), drumAOMat);
+        const dAo = new THREE.Mesh(dAoGeo, drumAOMat);
         dAo.rotation.x = -Math.PI / 2;
         dAo.position.y = -0.64;
         dAo.userData.skipGTAO = true;
@@ -356,6 +401,7 @@ export class DestructibleProps {
         g.traverse((o) => {
           if (o instanceof THREE.Mesh && o.name.startsWith('Merged_')) this.trackGeo(o.geometry);
         });
+        g.scale.setScalar(s);
         g.position.set(p.x, p.y, z);
         this.group.add(g);
 
@@ -363,7 +409,7 @@ export class DestructibleProps {
           this.physics.rapier.RigidBodyDesc.dynamic().setTranslation(p.x, p.y, z),
         );
         const col = this.physics.world.createCollider(
-          this.physics.rapier.ColliderDesc.cylinder(0.66, 0.5).setDensity(40).setFriction(0.6),
+          this.physics.rapier.ColliderDesc.cylinder(0.66 * s, 0.5 * s).setDensity(40).setFriction(0.6),
           rb,
         );
         this.physics.registerColliderMeta(col, { tag: 'drum', entityId: p.id });
@@ -432,21 +478,27 @@ export class DestructibleProps {
         plate.receiveShadow = true;
         g.add(plate);
 
-        const spGeo = this.trackGeo(new THREE.ConeGeometry(0.18, 0.95, 6));
+        // Instanced spikes: 1 draw call for all 16 cones per pit (was 16 draw calls per pit!)
         const cols = 4;
         const rows = 4;
+        const spikeInst = new THREE.InstancedMesh(spikeConeGeo, spikeMat, cols * rows);
+        spikeInst.castShadow = true;
+        let idx = 0;
         for (let ix = 0; ix < cols; ix++) {
           for (let iz = 0; iz < rows; iz++) {
-            const sp = new THREE.Mesh(spGeo, spikeMat);
-            sp.position.set(
+            this.tmpDummy.position.set(
               -w * 0.38 + (ix / (cols - 1)) * w * 0.76,
               0.46,
               -1.6 + (iz / (rows - 1)) * 3.2,
             );
-            sp.castShadow = true;
-            g.add(sp);
+            this.tmpDummy.rotation.set(0, 0, 0);
+            this.tmpDummy.scale.setScalar(1);
+            this.tmpDummy.updateMatrix();
+            spikeInst.setMatrixAt(idx++, this.tmpDummy.matrix);
           }
         }
+        spikeInst.instanceMatrix.needsUpdate = true;
+        g.add(spikeInst);
         g.position.set(p.x, p.y, z);
         this.group.add(g);
         this.spikes.push({
@@ -462,49 +514,32 @@ export class DestructibleProps {
           const clone = this.hexCoinTemplate.clone(true);
           clone.traverse((o) => {
             if (o instanceof THREE.Mesh && o.material instanceof THREE.MeshStandardMaterial) {
-              if (o.material.name.includes('Core')) {
-                o.material = starMat;
-              } else {
-                o.material = coinMat;
-              }
+              o.castShadow = true;
+              o.receiveShadow = true;
+              o.material = o.material.name.includes('Core') ? starMat : coinMat;
             }
           });
-          clone.scale.setScalar(1.26);
-          const outline = clone.clone(true);
-          outline.traverse((o) => {
-            if (o instanceof THREE.Mesh) o.material = pickupOutlineMat;
-          });
-          outline.scale.setScalar(1.38);
-          g.add(outline, clone);
+          clone.scale.setScalar(1.28);
+          g.add(clone);
         } else {
-          const coinOutline = new THREE.Mesh(coinGeo, pickupOutlineMat);
-          coinOutline.scale.setScalar(1.12);
-          g.add(coinOutline, new THREE.Mesh(coinGeo, coinMat));
+          const coinMesh = new THREE.Mesh(coinGeo, coinMat);
+          coinMesh.castShadow = true;
+          coinMesh.receiveShadow = true;
+          g.add(coinMesh);
         }
-        // Subtle crisp corner shine glint
+        // Subtle crisp metallic specular glint (zero cartoon BackSide outline!)
         const halo = new THREE.Sprite(pickupGlowMat);
-        halo.position.set(0.18, 0.22, 0.16);
-        halo.scale.set(1.15, 1.15, 1);
+        halo.position.set(0.18, 0.22, 0.18);
+        halo.scale.set(0.95, 0.95, 1);
         g.add(halo);
         g.position.set(p.x, p.y, z);
         this.group.add(g);
         this.pickups.push({ placement: p, mesh: g, collected: false, baseY: p.y });
       } else if (p.kind === 'ring') {
         const g = new THREE.Group();
-        const outer = new THREE.Mesh(
-          this.trackGeo(new THREE.TorusGeometry(2.65, 0.22, 12, 32)),
-          this.trackMat(new THREE.MeshStandardMaterial({
-            color: 0xff8c24,
-            emissive: new THREE.Color(0xff6b1a),
-            emissiveIntensity: 2.0,
-            roughness: 0.3,
-          })),
-        );
+        const outer = new THREE.Mesh(ringOuterGeo, ringOuterMat);
         outer.rotation.y = Math.PI / 2 - 0.42;
-        const inner = new THREE.Mesh(
-          this.trackGeo(new THREE.TorusGeometry(2.38, 0.08, 8, 32)),
-          this.trackMat(new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.85 })),
-        );
+        const inner = new THREE.Mesh(ringInnerGeo, ringInnerMat);
         inner.rotation.y = Math.PI / 2 - 0.42;
         g.add(outer, inner);
         g.position.set(p.x, p.y, z);
@@ -513,15 +548,9 @@ export class DestructibleProps {
       } else if (p.kind === 'wrecking_ball') {
         const pivot = new THREE.Group();
         pivot.position.set(p.x, p.y + 7.5, z);
-        const chain = new THREE.Mesh(
-          this.trackGeo(new THREE.CylinderGeometry(0.1, 0.1, 7.5, 8)),
-          hazardMat,
-        );
+        const chain = new THREE.Mesh(ballChainGeo, hazardMat);
         chain.position.y = -3.75;
-        const ball = new THREE.Mesh(
-          this.trackGeo(new THREE.SphereGeometry(1.35, 16, 14)),
-          spikeMat,
-        );
+        const ball = new THREE.Mesh(ballSphereGeo, spikeMat);
         ball.position.y = -7.5;
         ball.castShadow = true;
         pivot.add(chain, ball);
@@ -534,17 +563,7 @@ export class DestructibleProps {
           basePos: new THREE.Vector3(p.x, p.y, z),
         });
       } else if (p.kind === 'glass') {
-        const g = new THREE.Mesh(
-          this.trackGeo(new THREE.BoxGeometry(0.22, 2.2, 3.0)),
-          this.trackMat(new THREE.MeshPhysicalMaterial({
-            color: 0x8be9ff,
-            transparent: true,
-            opacity: 0.58,
-            roughness: 0.06,
-            metalness: 0.15,
-            clearcoat: 1.0,
-          })),
-        );
+        const g = new THREE.Mesh(glassGeo, glassMat);
         g.position.set(p.x, p.y, z);
         this.group.add(g);
         const rb = this.physics.world.createRigidBody(
@@ -566,15 +585,14 @@ export class DestructibleProps {
         });
       } else if (p.kind === 'star') {
         const g = new THREE.Group();
-        const outline = new THREE.Mesh(starGeo, pickupOutlineMat);
-        outline.scale.setScalar(1.11);
         const core = new THREE.Mesh(starGeo, starMat);
         core.castShadow = true;
-        // Crisp compact upper glint shine (stands out cleanly over pale sky & golden sand!)
+        core.receiveShadow = true;
+        // Restrained HDR metallic edge glint reflecting biome sun
         const halo = new THREE.Sprite(pickupGlowMat);
-        halo.position.set(0.24, 0.28, 0.20);
-        halo.scale.set(1.42, 1.42, 1);
-        g.add(outline, core, halo);
+        halo.position.set(0.24, 0.28, 0.22);
+        halo.scale.set(1.15, 1.15, 1);
+        g.add(core, halo);
         g.position.set(p.x, p.y, z);
         this.group.add(g);
         this.pickups.push({ placement: p, mesh: g, collected: false, baseY: p.y });
@@ -613,7 +631,7 @@ export class DestructibleProps {
 
   update(dt: number, car: VehicleRig, isRunning: boolean): { hitSpikes: boolean } {
     this.animTime += dt;
-    const carPos = car.getPosition();
+    const carPos = car.getPosition(this.tmpCarPos);
     let hitSpikes = false;
 
     // Spin & collect coins / stars
@@ -728,8 +746,8 @@ export class DestructibleProps {
 
     const origin = d.body.translation();
     const cv = car.body.linvel();
-    const plankGeo = this.trackGeo(new THREE.BoxGeometry(0.68, 0.16, 0.22));
-    const plankMat = this.trackMat(new THREE.MeshStandardMaterial({ color: 0x8f5f32, roughness: 0.85 }));
+    const plankGeo = this.shardPlankGeo ?? this.trackGeo(new THREE.BoxGeometry(0.68, 0.16, 0.22));
+    const plankMat = this.shardPlankMat ?? this.trackMat(new THREE.MeshStandardMaterial({ color: 0x8f5f32, roughness: 0.85 }));
 
     for (let i = 0; i < 6; i++) {
       const m = new THREE.Mesh(plankGeo, plankMat);
@@ -768,15 +786,15 @@ export class DestructibleProps {
     }
 
     const pos = d.body.translation();
-    const origin = new THREE.Vector3(pos.x, pos.y, pos.z);
+    const origin = this.tmpOrigin.set(pos.x, pos.y, pos.z);
     const radius = 9.0;
 
-    // Push car & nearby dynamic props radially
+    // Push car & nearby dynamic props radially (zero per-prop Vector3 allocs!)
     car.applyExplosion(origin, radius, 12000, 32);
     for (const other of this.dynamics) {
       if (other.broken || other === d) continue;
       const op = other.body.translation();
-      const diff = new THREE.Vector3(op.x - origin.x, op.y - origin.y + 0.6, op.z - origin.z);
+      const diff = this.tmpDiff.set(op.x - origin.x, op.y - origin.y + 0.6, op.z - origin.z);
       const dist = diff.length();
       if (dist < radius && dist > 0.01) {
         diff.normalize();
@@ -842,6 +860,8 @@ export class DestructibleProps {
 
   dispose(): void {
     this.clear();
+    this.pickupGlowTex?.dispose();
+    this.pickupGlowTex = null;
     this.scene.remove(this.group);
   }
 }

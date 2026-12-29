@@ -109,6 +109,14 @@ export class DrawController {
   private rawPoints: Vec2[] = [];
   private finalPoints: Vec2[] = [];
   private previewTrack: GeneratedTrack | null = null;
+  private previewDirty = false;
+  private readonly sharedPreviewMat = new THREE.MeshBasicMaterial({
+    color: 0x22f2e2,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
   private builtTrack: GeneratedTrack | null = null;
   private anchorMeshes: THREE.Group[] = [];
   private trackParent: THREE.Group;
@@ -244,6 +252,10 @@ export class DrawController {
 
   update(dt: number): void {
     this.animTime += dt;
+    if (this.previewDirty) {
+      this.previewDirty = false;
+      this.rebuildPreviewNow();
+    }
     const pulse = 1 + Math.sin(this.animTime * 4.2) * 0.12;
     for (const g of this.anchorMeshes) {
       if (!g.visible) continue;
@@ -372,12 +384,13 @@ export class DrawController {
       this.rawPoints.push(pt);
     }
 
-    this.updatePreview();
+    this.previewDirty = true;
   }
 
   private onPointerUp(): void {
     if (!this.drawing) return;
     this.drawing = false;
+    this.previewDirty = false;
     this.finalizeStroke(this.rawPoints);
   }
 
@@ -413,23 +426,27 @@ export class DrawController {
     return { valid: true, reason: '', lengthMeters: len, budgetMeters: budget, hasStroke: true };
   }
 
-  private updatePreview(): void {
+  private rebuildPreviewNow(): void {
     if (!this.level || this.rawPoints.length < 2) return;
     const ordered = this.normalizeDirection(this.rawPoints);
     const smoothed = resampleUniform(rdpSimplify(chaikinSmooth(ordered), 0.16), RESAMPLE_SPACING);
     const val = this.validatePoints(smoothed);
     this.disposePreview();
-    this.previewTrack = buildProceduralTrack(this.activeTool, smoothed, this.physics, this.level.groundY, true, this.loader);
     const color = val.valid
       ? val.lengthMeters > val.budgetMeters * 0.85
         ? 0xf59e0b
         : 0x22f2e2
       : 0xef4444;
-    this.previewTrack.group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshBasicMaterial) {
-        obj.material.color.setHex(color);
-      }
-    });
+    this.sharedPreviewMat.color.setHex(color);
+    this.previewTrack = buildProceduralTrack(
+      this.activeTool,
+      smoothed,
+      this.physics,
+      this.level.groundY,
+      true,
+      this.loader,
+      this.sharedPreviewMat,
+    );
     this.trackParent.add(this.previewTrack.group);
     this.emitValidation(val);
   }
@@ -457,13 +474,17 @@ export class DrawController {
       this.builtTrack = buildProceduralTrack(this.activeTool, smoothed, this.physics, this.level.groundY, false, this.loader);
       this.trackParent.add(this.builtTrack.group);
     } else {
-      // Keep red translucent preview so player immediately sees what failed
-      this.previewTrack = buildProceduralTrack(this.activeTool, smoothed, this.physics, this.level.groundY, true, this.loader);
-      this.previewTrack.group.traverse((obj) => {
-        if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshBasicMaterial) {
-          obj.material.color.setHex(0xef4444);
-        }
-      });
+      // Keep red translucent preview so player immediately sees what failed (shared material!)
+      this.sharedPreviewMat.color.setHex(0xef4444);
+      this.previewTrack = buildProceduralTrack(
+        this.activeTool,
+        smoothed,
+        this.physics,
+        this.level.groundY,
+        true,
+        this.loader,
+        this.sharedPreviewMat,
+      );
       this.trackParent.add(this.previewTrack.group);
       if (val.reason === 'TOO_STEEP') this.bus.emit('toast', 'TOO STEEP — LOWER THE ANGLE');
     }
@@ -494,6 +515,7 @@ export class DrawController {
 
   dispose(): void {
     this.clearAll();
+    this.sharedPreviewMat.dispose();
     this.canvas.removeEventListener('pointerdown', this.boundDown);
     window.removeEventListener('pointermove', this.boundMove);
     window.removeEventListener('pointerup', this.boundUp);

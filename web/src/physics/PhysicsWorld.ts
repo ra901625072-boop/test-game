@@ -26,6 +26,13 @@ export class PhysicsWorld {
     params.numAdditionalFrictionIterations = 4;
   }
 
+  setSolverProfile(lean: boolean): void {
+    if (!this.world) return;
+    const params = this.world.integrationParameters;
+    params.numSolverIterations = lean ? 6 : 8;
+    params.numAdditionalFrictionIterations = lean ? 2 : 4;
+  }
+
   setGravityScale(scale: number): void {
     this.world.gravity.y = -9.81 * scale;
   }
@@ -47,7 +54,7 @@ export class PhysicsWorld {
     const clampedDt = Math.min(frameDt, 0.05) * timeScale;
     this.accumulator += clampedDt;
     let steps = 0;
-    const maxSteps = 10;
+    const maxSteps = 6;
     while (this.accumulator >= this.fixedDt && steps < maxSteps) {
       onSubStep(this.fixedDt);
       this.world.step();
